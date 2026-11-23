@@ -12,10 +12,15 @@ class CSCartIntegrationSettings(Document):
 		self.validate_price_list_currency()
 		self.validate_sku_field()
 		self.validate_store_url()
+		from isoft_cscart_integration.pricing import validate_rules
+		validate_rules(self)
 
 	def validate_price_sync(self):
-		if self.sync_price and not self.price_list:
-			frappe.throw(_("Select a Selling Price List before enabling Sync Price."))
+		# Price Rules can price items on their own (e.g. from Stylus), so a price
+		# list is only required when no enabled rule exists.
+		has_rules = any(r.enabled for r in (self.get("price_rules") or []))
+		if self.sync_price and not self.price_list and not has_rules:
+			frappe.throw(_("Select a Selling Price List or add a Price Rule before enabling Sync Price."))
 
 	def validate_price_list_currency(self):
 		if not self.price_list:

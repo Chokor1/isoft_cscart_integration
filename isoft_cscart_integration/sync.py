@@ -22,7 +22,7 @@ from html import unescape
 import frappe
 from frappe.utils import cint, flt, now_datetime
 
-from isoft_cscart_integration import api, erp
+from isoft_cscart_integration import api, erp, pricing
 
 
 def clean_name(value, limit=120):
@@ -218,6 +218,7 @@ def build_plan(settings):
 	ext_failures = []
 	qtys = erp.erp_quantities(settings, list(items.keys()), failures=ext_failures, items_meta=items) if settings.sync_stock or settings.create_products else {}
 	prices = erp.erp_prices(settings, items) if settings.sync_price or settings.create_products else {}
+	resolver = pricing.PriceResolver(settings, items) if settings.sync_price or settings.create_products else None
 
 	norm_to_item = {}
 	for code, meta in items.items():
@@ -264,21 +265,22 @@ def build_plan(settings):
 				if cint(row.cscart_amount) > 0 and erp_qty == 0:
 					stats["zero_outs"] += 1
 
-		# --- price ---
+		# --- price (Price Rules first, then the Selling Price List) ---
+		price_rule = None
 		if settings.sync_price and not (site_disabled and not settings.update_disabled_products):
 			erp_rate = prices.get(item_code)
-			has_price = erp_rate not in (None, 0, 0.0)
-			if not (settings.never_send_zero_price and not has_price):
-				if erp_rate is not None:
-					p = compute_site_price(settings, erp_rate)
-					if abs(p - flt(row.cscart_price)) >= 0.01:
-						if _price_within_limit(settings, row, p):
-							payload["price"] = p
-							kinds.append("price")
-							stats["price_changes"] += 1
-						else:
-							# change too large — skip it, don't write
-							stats["price_held"] += 1
+			p, price_rule = resolver.price(item_code, erp_rate)
+			if p is None and erp_rate is not None and not settings.never_send_zero_price:
+				p = compute_site_price(settings, erp_rate)  # an explicit 0 price list rate
+			if p is not None:
+				if abs(p - flt(row.cscart_price)) >= 0.01:
+					if _price_within_limit(settings, row, p):
+						payload["price"] = p
+						kinds.append("price")
+						stats["price_changes"] += 1
+					else:
+						# change too large — skip it, don't write
+						stats["price_held"] += 1
 
 		# --- disable (item disabled in ERP) ---
 		if settings.sync_disable and meta["disabled"] and row.cscart_status == "A":
@@ -301,24 +303,26 @@ def build_plan(settings):
 				stats["enabled"] = stats.get("enabled", 0) + 1
 
 		if payload:
-			plan.append({
+			action = {
 				"action": "update",
 				"product_id": row.product_id,
 				"item_code": item_code,
 				"sku": meta["sku"],
 				"payload": payload,
 				"kind": kinds,
-			})
+			}
+			if price_rule and "price" in kinds:
+				action["price_rule"] = price_rule  # shown in the log; never sent to the store
+			plan.append(action)
 
 	# --- create ---
 	if settings.create_products:
 		for code, meta in items.items():
 			if meta["sku_normalized"] in mapped_norms:
 				continue
-			erp_rate = prices.get(code)
-			if erp_rate in (None, 0, 0.0):
+			p, create_rule = resolver.price(code, prices.get(code))
+			if not p:
 				continue
-			p = compute_site_price(settings, erp_rate)
 			amount = cint(qtys.get(code, 0))
 			create_payload = {
 				"product": (meta.get(settings.new_product_name_field) or meta["item_name"] or code),
@@ -340,6 +344,7 @@ def build_plan(settings):
 				"sku": meta["sku"],
 				"payload": create_payload,
 				"kind": ["create"],
+				"price_rule": create_rule,
 			})
 			stats["created"] += 1
 

@@ -1,0 +1,30 @@
+{
+ "actions": [],
+ "creation": "2026-11-23 00:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": ["enabled", "rule_name", "condition", "source", "column_break_1", "price_basis", "factor"],
+ "fields": [
+  {"default": "1", "fieldname": "enabled", "fieldtype": "Check", "in_list_view": 1, "label": "Enabled"},
+  {"fieldname": "rule_name", "fieldtype": "Data", "in_list_view": 1, "label": "Rule Name"},
+  {"default": "No local stock, source has stock", "fieldname": "condition", "fieldtype": "Select", "in_list_view": 1, "label": "When",
+   "options": "No local stock, source has stock\nHas local stock\nAny item"},
+  {"description": "External Stock Source name (e.g. Stylus). Blank = any source.", "fieldname": "source", "fieldtype": "Data", "in_list_view": 1, "label": "Source"},
+  {"fieldname": "column_break_1", "fieldtype": "Column Break"},
+  {"default": "Source price", "fieldname": "price_basis", "fieldtype": "Select", "in_list_view": 1, "label": "Price From",
+   "options": "Source price\nERP price list"},
+  {"default": "1", "description": "Multiplier, e.g. 1.1111 × 0.98", "fieldname": "factor", "fieldtype": "Data", "in_list_view": 1, "label": "Multiply By"}
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-23 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Isoft CSCart Integration",
+ "name": "CSCart Price Rule",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "track_changes": 1
+}

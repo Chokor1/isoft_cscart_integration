@@ -10,7 +10,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, flt, now_datetime
 
-from isoft_cscart_integration import api, erp, external, sync
+from isoft_cscart_integration import api, erp, external, pricing, sync
 
 SETTINGS_DT = "CSCart Integration Settings"
 
@@ -98,6 +98,11 @@ def get_state():
 		"exclude_items": r.exclude_items, "exclude_brands": r.exclude_brands,
 		"exclude_item_groups": r.exclude_item_groups,
 	} for r in (s.external_sources or [])]
+
+	settings["price_rules"] = [{
+		"enabled": r.enabled, "rule_name": r.rule_name, "condition": r.condition,
+		"source": r.source, "price_basis": r.price_basis, "factor": r.factor,
+	} for r in (s.get("price_rules") or [])]
 
 	settings["last_sync_on"] = s.last_sync_on
 	settings["last_full_sync_on"] = s.last_full_sync_on
@@ -467,6 +472,7 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 	has_qty = bool(s.get("warehouses")) or bool(src_data)
 	total = erp.erp_quantities(s, item_keys, items_meta=items) if has_qty else {}
 	prices = erp.erp_prices(s, items) if s.price_list else {}
+	resolver = pricing.PriceResolver(s, items, item_keys)
 
 	map_rows = frappe.get_all(
 		"CSCart Product Map",
@@ -494,7 +500,7 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 		else:
 			local_qty, sources_row, total_qty, qty_diff, qty_diff_pct = None, [], None, None, None
 		erp_rate = prices.get(item_code) if matched else None
-		erp_price = sync.compute_site_price(s, erp_rate) if erp_rate else None
+		erp_price, price_rule = resolver.price(item_code, erp_rate) if matched else (None, None)
 		site_price = flt(r.cscart_price)
 		# Δ = ERP − Site, same convention as qty.
 		price_diff = round(erp_price - site_price, 2) if erp_price is not None else None
@@ -504,7 +510,7 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 			"product_name": r.product_name, "site_status": r.cscart_status,
 			"local_qty": local_qty, "sources": sources_row, "total_qty": total_qty, "erp_qty": total_qty,
 			"site_qty": site_amount, "qty_diff": qty_diff, "qty_diff_pct": qty_diff_pct,
-			"erp_price": erp_price, "site_price": site_price, "price_diff": price_diff, "price_diff_pct": price_diff_pct,
+			"erp_price": erp_price, "price_rule": price_rule, "site_price": site_price, "price_diff": price_diff, "price_diff_pct": price_diff_pct,
 			"matched": matched,
 		})
 
@@ -592,6 +598,18 @@ def save_settings(payload):
 				"exclude_item_groups": row.get("exclude_item_groups"),
 			})
 
+	if "price_rules" in data:
+		s.set("price_rules", [])
+		for row in (data.get("price_rules") or []):
+			s.append("price_rules", {
+				"enabled": 1 if row.get("enabled") else 0,
+				"rule_name": (row.get("rule_name") or "").strip(),
+				"condition": row.get("condition") or pricing.NO_LOCAL,
+				"source": (row.get("source") or "").strip(),
+				"price_basis": row.get("price_basis") or pricing.SOURCE_PRICE,
+				"factor": (str(row.get("factor") or "").strip() or "1"),
+			})
+
 	s.save(ignore_permissions=True)
 	frappe.db.commit()
 	return get_state()
@@ -653,6 +671,7 @@ def get_preview(only_diff=1, search=None, limit=500):
 	items = erp.eligible_items(s)
 	qtys = erp.erp_quantities(s, list(items.keys()))
 	prices = erp.erp_prices(s, items)
+	resolver = pricing.PriceResolver(s, items)
 	norm_to_item = {m["sku_normalized"]: c for c, m in items.items() if m["sku_normalized"]}
 
 	map_rows = frappe.get_all(
@@ -671,7 +690,7 @@ def get_preview(only_diff=1, search=None, limit=500):
 			mapped_norms.add(r.sku_normalized)
 		erp_qty = cint(qtys.get(item_code, 0)) if matched else None
 		erp_rate = prices.get(item_code) if matched else None
-		erp_price = sync.compute_site_price(s, erp_rate) if erp_rate else None
+		erp_price = resolver.price(item_code, erp_rate)[0] if matched else None
 
 		qty_diff = (erp_qty - cint(r.cscart_amount)) if matched else None
 		price_diff_pct = None
