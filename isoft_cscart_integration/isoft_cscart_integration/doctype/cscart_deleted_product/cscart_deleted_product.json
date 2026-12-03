@@ -1,0 +1,122 @@
+{
+ "actions": [],
+ "autoname": "format:CSD-{YYYY}-{#####}",
+ "creation": "2026-12-03 18:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "product_id",
+  "sku",
+  "product_name",
+  "site_status",
+  "site_amount",
+  "site_price",
+  "result",
+  "message",
+  "requested_by",
+  "deleted_on",
+  "backup"
+ ],
+ "fields": [
+  {
+   "fieldname": "product_id",
+   "fieldtype": "Data",
+   "label": "CS-Cart Product ID",
+   "in_list_view": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "sku",
+   "fieldtype": "Data",
+   "label": "SKU",
+   "in_list_view": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "product_name",
+   "fieldtype": "Data",
+   "label": "Product Name",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "site_status",
+   "fieldtype": "Data",
+   "label": "Site Status",
+   "read_only": 1
+  },
+  {
+   "fieldname": "site_amount",
+   "fieldtype": "Int",
+   "label": "Site Amount",
+   "read_only": 1
+  },
+  {
+   "fieldname": "site_price",
+   "fieldtype": "Float",
+   "label": "Site Price",
+   "read_only": 1
+  },
+  {
+   "fieldname": "result",
+   "fieldtype": "Select",
+   "label": "Result",
+   "options": "Deleted\nSkipped\nFailed",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "message",
+   "fieldtype": "Small Text",
+   "label": "Message",
+   "read_only": 1
+  },
+  {
+   "fieldname": "requested_by",
+   "fieldtype": "Data",
+   "label": "Requested By",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "deleted_on",
+   "fieldtype": "Datetime",
+   "label": "Date",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "backup",
+   "fieldtype": "Code",
+   "options": "JSON",
+   "label": "Product as it was on the website",
+   "read_only": 1
+  }
+ ],
+ "in_create": 1,
+ "links": [],
+ "modified": "2026-12-03 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Isoft CSCart Integration",
+ "name": "CSCart Deleted Product",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "read": 1,
+   "report": 1,
+   "export": 1,
+   "role": "System Manager"
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "export": 1,
+   "role": "CSCart Manager"
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "track_changes": 0
+}

@@ -16,13 +16,14 @@ Design notes
 import json
 import re
 import time
+import uuid
 from collections import defaultdict
 from html import unescape
 
 import frappe
-from frappe.utils import cint, flt, now_datetime
+from frappe.utils import add_to_date, cint, flt, get_datetime, now_datetime
 
-from isoft_cscart_integration import api, erp, pricing
+from isoft_cscart_integration import api, erp, external, pricing
 
 
 def clean_name(value, limit=120):
@@ -35,9 +36,15 @@ def clean_name(value, limit=120):
 	return s[:limit]
 
 LOCK_KEY = "cscart_sync_running"
-LOCK_TTL = 3600
+LOCK_TTL = 900          # renewed while a run is alive, so a killed worker frees it quickly
+HEARTBEAT_EVERY = 60
+JOB_TIMEOUT = 3600
+SEND_BUDGET = 45 * 60   # stop sending before the worker's timeout; the next run continues
+RETRY_MINUTES = 10
+MAX_QUICK_RETRIES = 3
+ALERT_EVERY = 6 * 3600  # repeat the same warning email at most this often
 CHANGES_CAP = 2000
-COMMIT_EVERY = 100
+COMMIT_EVERY = 20
 MAX_CONSECUTIVE_FAILURES = 10
 
 FREQ_MINUTES = {
@@ -54,19 +61,64 @@ FREQ_MINUTES = {
 # Locking
 # ===========================================================================
 
-def _acquire_lock():
-	cache = frappe.cache()
-	return bool(cache.set(cache.make_key(LOCK_KEY), 1, nx=True, ex=LOCK_TTL))
+class LockLost(Exception):
+	pass
 
 
-def _release_lock():
-	cache = frappe.cache()
-	cache.delete(cache.make_key(LOCK_KEY))
+class RunLock(object):
+	"""Redis lock with an owner, so a run can only renew or release its own."""
+
+	def __init__(self):
+		self.cache = frappe.cache()
+		self.key = self.cache.make_key(LOCK_KEY)
+		self.token = uuid.uuid4().hex.encode()
+		self.beat = 0
+
+	def acquire(self):
+		self.beat = time.monotonic()
+		return bool(self.cache.set(self.key, self.token, nx=True, ex=LOCK_TTL))
+
+	def heartbeat(self):
+		if time.monotonic() - self.beat < HEARTBEAT_EVERY:
+			return
+		owner = self.cache.get(self.key)
+		if owner == self.token:
+			self.cache.expire(self.key, LOCK_TTL)
+		elif owner or not self.cache.set(self.key, self.token, nx=True, ex=LOCK_TTL):
+			raise LockLost("Another run took over the lock; this one stopped.")
+		self.beat = time.monotonic()
+
+	def release(self):
+		if self.cache.get(self.key) == self.token:
+			self.cache.delete(self.key)
 
 
 def is_running():
 	cache = frappe.cache()
 	return bool(cache.get(cache.make_key(LOCK_KEY)))
+
+
+def fail_abandoned_logs():
+	"""Logs still "Running" although nobody is: the worker was killed. Call only
+	while no other run can be alive (holding the lock, or seeing it free)."""
+	names = frappe.get_all("CSCart Sync Log", filters={"status": "Running"}, pluck="name")
+	for name in names:
+		frappe.db.set_value("CSCart Sync Log", name, {
+			"status": "Failed", "finished_on": now_datetime(),
+			"errors": "The worker stopped before this run finished (restart, timeout or crash).",
+		}, update_modified=False)
+	if names:
+		frappe.db.commit()
+	return len(names)
+
+
+def _new_log(sync_type):
+	log = frappe.get_doc({
+		"doctype": "CSCart Sync Log", "sync_type": sync_type,
+		"status": "Running", "started_on": now_datetime(),
+	}).insert(ignore_permissions=True)
+	frappe.db.commit()
+	return log
 
 
 # ===========================================================================
@@ -84,6 +136,7 @@ def scheduled_sync():
 		return
 	if is_running():
 		return
+	fail_abandoned_logs()
 
 	now = now_datetime()
 	freq = FREQ_MINUTES.get(settings.sync_frequency, 60)
@@ -92,15 +145,36 @@ def scheduled_sync():
 	if last:
 		elapsed = (now - frappe.utils.get_datetime(last)).total_seconds() / 60.0
 		due = elapsed >= (freq - 1)
+	if not due and settings.next_retry_on:
+		due = now >= get_datetime(settings.next_retry_on)
 	if due:
+		# Stamp now: a busy queue must not collect one more job every 5 minutes.
+		_stamp({"last_attempt_on": now, "next_retry_on": None})
 		_enqueue("Full" if settings.refresh_map_each_run else "Incremental")
+
+
+def _stamp(values):
+	frappe.db.set_value("CSCart Integration Settings", None, values, update_modified=False)
+	frappe.db.commit()
+
+
+def _schedule_retry(count_it=True):
+	"""Try again in a few minutes instead of waiting for the next full interval.
+	After MAX_QUICK_RETRIES failures in a row, fall back to the normal schedule.
+	Returns how many quick retries had already been used."""
+	used = cint(frappe.db.get_single_value("CSCart Integration Settings", "retry_count"))
+	if not count_it:
+		_stamp({"next_retry_on": add_to_date(now_datetime(), minutes=RETRY_MINUTES)})
+	elif used < MAX_QUICK_RETRIES:
+		_stamp({"next_retry_on": add_to_date(now_datetime(), minutes=RETRY_MINUTES), "retry_count": used + 1})
+	return used
 
 
 def _enqueue(sync_type):
 	frappe.enqueue(
 		"isoft_cscart_integration.sync.run_sync",
 		queue="long",
-		timeout=LOCK_TTL,
+		timeout=JOB_TIMEOUT,
 		job_name="cscart_sync_{0}".format(sync_type.lower()),
 		sync_type=sync_type,
 	)
@@ -110,8 +184,11 @@ def _enqueue(sync_type):
 # Product map refresh
 # ===========================================================================
 
-def refresh_product_map(log=None):
-	"""Page through every product and upsert the map by product_id."""
+def refresh_product_map(notes=None, heartbeat=None):
+	"""Read the whole catalogue, then upsert the map by product_id. Nothing is
+	written unless the read succeeds, and map rows are only removed when the read
+	is proven complete."""
+	notes = notes if notes is not None else []
 	settings = frappe.get_single("CSCart Integration Settings")
 	client = api.get_client(settings)
 
@@ -119,18 +196,16 @@ def refresh_product_map(log=None):
 		r.name: r
 		for r in frappe.get_all(
 			"CSCart Product Map",
-			fields=["name", "product_id", "sku_normalized", "item_code"],
+			fields=["name", "oos_disabled"],
 			limit_page_length=0,
 		)
 	}
-	seen = set()
+	products, complete = client.list_products(heartbeat)
+	if not products:
+		raise api.CSCartError("CS-Cart returned an empty product list; the map was left unchanged.")
 	duplicates = defaultdict(list)
 
-	for p in client.iter_products():
-		pid = str(p.get("product_id"))
-		if not pid:
-			continue
-		seen.add(pid)
+	for pid, p in products.items():
 		sku = p.get("product_code")
 		sku_norm = erp.normalize_sku(sku)
 		if sku_norm:
@@ -145,13 +220,20 @@ def refresh_product_map(log=None):
 			"cscart_price": flt(p.get("price")),
 		}
 		if pid in existing:
+			if values["cscart_status"] == "A" and cint(existing[pid].oos_disabled):
+				# Someone enabled it by hand: it is no longer "ours" to re-enable later.
+				values["oos_disabled"] = 0
 			frappe.db.set_value("CSCart Product Map", pid, values, update_modified=False)
 		else:
 			doc = frappe.get_doc({"doctype": "CSCart Product Map", "product_id": pid, **values})
 			doc.insert(ignore_permissions=True)
 
-	# Delete map rows for products that no longer exist on the site.
-	stale = [name for name in existing if name not in seen]
+	# Remove rows for products that are gone — only if the read is provably whole.
+	stale = [name for name in existing if name not in products]
+	if stale and not complete:
+		notes.append("The product list from CS-Cart was incomplete ({0} read): {1} missing product(s) kept in the map.".format(
+			len(products), len(stale)))
+		stale = []
 	for name in stale:
 		frappe.delete_doc("CSCart Product Map", name, ignore_permissions=True, force=True)
 
@@ -161,11 +243,8 @@ def refresh_product_map(log=None):
 	link_map_to_items(settings)
 
 	dup_skus = {k: v for k, v in duplicates.items() if len(v) > 1}
-	if dup_skus and log:
-		log.setdefault("_notes", []).append(
-			"Duplicate SKUs on site: {0}".format(", ".join(list(dup_skus)[:20]))
-		)
-	return {"total": len(seen), "stale_removed": len(stale), "duplicate_skus": len(dup_skus)}
+	return {"total": len(products), "complete": complete, "stale_removed": len(stale),
+		"duplicate_skus": len(dup_skus), "duplicates": list(dup_skus)[:20]}
 
 
 def link_map_to_items(settings=None):
@@ -213,12 +292,25 @@ def compute_site_price(settings, erp_rate):
 
 def build_plan(settings):
 	"""Return (plan, stats). plan is a list of actions:
-	{action: update|create, product_id, item_code, sku, payload, kind:[...]}"""
+	{action: update|create, product_id, item_code, sku, payload, kind:[...]}
+
+	Every source is read exactly once, so stock and price rules see the same data.
+	Products that depend on a source that is down are held: stock, status and any
+	price rule that needs that source are left exactly as they are."""
 	items = erp.eligible_items(settings)
-	ext_failures = []
-	qtys = erp.erp_quantities(settings, list(items.keys()), failures=ext_failures, items_meta=items) if settings.sync_stock or settings.create_products else {}
-	prices = erp.erp_prices(settings, items) if settings.sync_price or settings.create_products else {}
-	resolver = pricing.PriceResolver(settings, items) if settings.sync_price or settings.create_products else None
+	codes = list(items)
+	need_qty = bool(settings.sync_stock or settings.create_products or settings.disable_out_of_stock)
+	need_price = bool(settings.sync_price or settings.create_products)
+	entries = external.collect(settings, live=True) if need_qty or need_price else []
+	ext_failures = [{"name": e["name"], "error": e["error"], "as_of": e["as_of"]} for e in entries if e["error"]]
+	qtys = erp.erp_quantities(settings, codes, items_meta=items, entries=entries) if need_qty else {}
+	local = erp.local_raw_quantities(settings, codes) if need_qty else {}
+	if need_qty and codes and not local and (settings.warehouses or not entries):
+		# No stock records at all is a setup problem, not "everything sold out".
+		frappe.throw("The selected warehouses hold no stock records. Check Settings > Stock Source; nothing was sent.")
+	prices = erp.erp_prices(settings, items) if need_price else {}
+	resolver = pricing.PriceResolver(settings, items, entries=entries) if need_price else None
+	held = defaultdict(int)
 
 	norm_to_item = {}
 	for code, meta in items.items():
@@ -239,12 +331,23 @@ def build_plan(settings):
 		"created": 0,
 		"zero_outs": 0,
 		"matched": 0,
+		"price_waiting": 0,
 	}
 	mapped_norms = set()
+	# Items disabled in ERP are normally filtered out of `items`; "Disable on site
+	# when disabled in ERP" still needs to see them.
+	disabled_items = {}
+	if settings.sync_disable and settings.skip_disabled_items:
+		disabled_items = {m["sku_normalized"]: m for m in erp.eligible_items(settings, disabled_only=True).values() if m["sku_normalized"]}
 
 	for row in map_rows:
 		item_code = row.item_code or norm_to_item.get(row.sku_normalized)
 		if not item_code or item_code not in items:
+			gone = disabled_items.get(row.sku_normalized)
+			if gone and row.cscart_status == "A":
+				plan.append({"action": "update", "product_id": row.product_id, "item_code": gone["item_code"],
+					"sku": gone["sku"], "payload": {"status": "D"}, "kind": ["disable"]})
+				stats["disabled"] += 1
 			continue
 		if row.sku_normalized:
 			mapped_norms.add(row.sku_normalized)
@@ -254,22 +357,26 @@ def build_plan(settings):
 		erp_qty = cint(qtys.get(item_code, 0))
 		payload = {}
 		kinds = []
+		held_by = external.is_held(entries, item_code, local.get(item_code, 0), items) if need_qty else None
+		if held_by:
+			held[held_by] += 1
 
 		# --- stock ---
-		if settings.sync_stock and not (site_disabled and not settings.update_disabled_products):
+		if settings.sync_stock and not held_by and not (site_disabled and not settings.update_disabled_products):
 			if erp_qty != cint(row.cscart_amount):
 				payload["amount"] = erp_qty
 				kinds.append("stock")
 				stats["stock_changes"] += 1
-				if cint(row.cscart_amount) > 0 and erp_qty == 0:
-					stats["zero_outs"] += 1
 
 		# --- price (Price Rules first, then the Selling Price List) ---
 		price_rule = None
 		if settings.sync_price and not (site_disabled and not settings.update_disabled_products):
 			erp_rate = prices.get(item_code)
 			p, price_rule = resolver.price(item_code, erp_rate)
-			if p is None and erp_rate is not None and not settings.never_send_zero_price:
+			if p is pricing.HOLD:
+				p = None
+				stats["price_waiting"] += 1
+			elif p is None and erp_rate is not None and not settings.never_send_zero_price:
 				p = compute_site_price(settings, erp_rate)  # an explicit 0 price list rate
 			if p is not None:
 				if abs(p - flt(row.cscart_price)) >= 0.01:
@@ -286,7 +393,7 @@ def build_plan(settings):
 		# --- out of stock: disable at 0, re-enable on restock ---
 		# Only act on active ERP items, and only re-enable products that WE disabled
 		# for being out of stock (oos_disabled) — never a product the store disabled.
-		if settings.disable_out_of_stock and not meta["disabled"] and "status" not in payload:
+		if settings.disable_out_of_stock and not held_by and not meta["disabled"] and "status" not in payload:
 			if erp_qty == 0 and row.cscart_status == "A":
 				payload["status"] = "D"
 				kinds.append("oos-disable")
@@ -297,6 +404,11 @@ def build_plan(settings):
 				kinds.append("restock-enable")
 				stats["enabled"] = stats.get("enabled", 0) + 1
 
+		# Taking a product off sale: counted together so max_zero_outs sees all of it.
+		zero_out = cint(row.cscart_amount) > 0 and erp_qty == 0 and ("stock" in kinds or "oos-disable" in kinds)
+		if zero_out:
+			stats["zero_outs"] += 1
+
 		if payload:
 			action = {
 				"action": "update",
@@ -306,6 +418,8 @@ def build_plan(settings):
 				"payload": payload,
 				"kind": kinds,
 			}
+			if zero_out:
+				action["zero_out"] = True
 			if price_rule and "price" in kinds:
 				action["price_rule"] = price_rule  # shown in the log; never sent to the store
 			plan.append(action)
@@ -316,7 +430,7 @@ def build_plan(settings):
 			if meta["sku_normalized"] in mapped_norms:
 				continue
 			p, create_rule = resolver.price(code, prices.get(code))
-			if not p:
+			if not p or p is pricing.HOLD or external.is_held(entries, code, local.get(code, 0), items):
 				continue
 			amount = cint(qtys.get(code, 0))
 			create_payload = {
@@ -345,7 +459,34 @@ def build_plan(settings):
 
 	stats["unmatched_erp_items"] = len(items) - len(mapped_norms)
 	stats["external_failures"] = ext_failures
+	stats["held"] = dict(held)
+	frappe.db.commit()  # keep the last good supplier values collected above
 	return plan, stats
+
+
+def hold_zero_outs(plan):
+	"""Too many products would go off sale in one run: leave those as they are on the
+	website and let everything else through. Returns (plan, how many were held)."""
+	out, held = [], 0
+	for a in plan:
+		if a.get("zero_out"):
+			held += 1
+			payload = {k: v for k, v in a["payload"].items() if k not in ("amount", "status")}
+			if not payload:
+				continue
+			a = dict(a, payload=payload, kind=[k for k in a["kind"] if k not in ("stock", "oos-disable")])
+			a.pop("zero_out")
+		out.append(a)
+	return out, held
+
+
+def _send_order(a):
+	"""Overselling first: going off sale, then stock, then price, then new products."""
+	if a["action"] == "create":
+		return 3
+	if a.get("zero_out") or "status" in a["payload"]:
+		return 0
+	return 1 if "amount" in a["payload"] else 2
 
 
 # ===========================================================================
@@ -353,64 +494,92 @@ def build_plan(settings):
 # ===========================================================================
 
 def run_sync(sync_type="Incremental"):
-	if not _acquire_lock():
+	lock = RunLock()
+	if not lock.acquire():
 		return {"skipped": "another run is in progress"}
 
-	settings = frappe.get_single("CSCart Integration Settings")
 	start = time.monotonic()
-	log = frappe.get_doc({
-		"doctype": "CSCart Sync Log",
-		"sync_type": sync_type,
-		"status": "Running",
-		"started_on": now_datetime(),
-	}).insert(ignore_permissions=True)
-	frappe.db.commit()
-
-	# stamp attempt timestamps
-	stamp = {"last_attempt_on": now_datetime()}
-	if sync_type == "Full":
-		stamp["last_full_attempt_on"] = now_datetime()
-	frappe.db.set_value("CSCart Integration Settings", None, stamp, update_modified=False)
-	frappe.db.commit()
-
-	notes = {}
+	log, notes, info, stats, retry = None, [], [], {}, False
 	try:
-		if sync_type == "Full" or not frappe.db.count("CSCart Product Map"):
-			refresh_product_map(notes)
+		fail_abandoned_logs()
+		settings = frappe.get_single("CSCart Integration Settings")
+		log = _new_log(sync_type)
+		stamp = {"last_attempt_on": now_datetime(), "next_retry_on": None}
+		if sync_type == "Full":
+			stamp["last_full_attempt_on"] = now_datetime()
+		_stamp(stamp)
+
+		has_map = bool(frappe.db.count("CSCart Product Map"))
+		if sync_type == "Full" or not has_map:
+			try:
+				result = refresh_product_map(notes, lock.heartbeat)
+				if result["duplicates"]:
+					info.append("Same SKU on more than one website product (each gets the full stock): {0}".format(
+						", ".join(result["duplicates"])))
+			except api.CSCartError as e:
+				frappe.db.rollback()
+				if not has_map:
+					raise
+				retry = True
+				notes.append("Could not read the website, so this run used the map from the last successful read. {0}".format(e))
+		lock.heartbeat()
 
 		plan, stats = build_plan(settings)
+		lock.heartbeat()
 
-		# --- external source failure policy ---
-		fails = stats.get("external_failures") or []
-		if fails and (settings.external_fail_mode or "Skip the run") == "Skip the run":
-			_finish(log, "Aborted", stats, start, plan_only=True,
-				error="External source(s) unreachable: {0}. Run skipped (fail mode = Skip the run); nothing sent.".format(", ".join(fails)))
-			return {"status": "Aborted", "log": log.name, "external_failures": fails}
+		# --- sources that are down ---
+		fails = stats["external_failures"]
+		for f in fails:
+			n = stats["held"].get(f["name"], 0)
+			notes.append("{0} is unavailable ({1}). {2}".format(f["name"], f["error"],
+				"{0} product(s) it supplies were left unchanged.".format(n) if n else
+				("Using its values from {0}.".format(str(f["as_of"])[:16]) if f["as_of"] else "")))
+		if fails and (settings.external_fail_mode or external.SKIP) == external.SKIP:
+			_schedule_retry()
+			_finish(log, "Aborted", stats, start, error="Run skipped (fail mode = Skip the run); nothing sent.\n" + "\n".join(notes))
+			return {"status": "Aborted", "log": log.name, "external_failures": [f["name"] for f in fails]}
+		if stats["price_waiting"]:
+			notes.append("{0} price(s) left unchanged: the source's prices are not available or are over {1} hours old.".format(
+				stats["price_waiting"], pricing.MAX_PRICE_AGE_HOURS))
 
-		# --- guards ---
-		if stats["zero_outs"] > cint(settings.max_zero_outs):
-			_finish(log, "Aborted", stats, start, plan_only=True,
-				error="Zero-outs {0} exceed max_zero_outs {1}. Nothing sent.".format(
-					stats["zero_outs"], settings.max_zero_outs))
-			return {"status": "Aborted", "log": log.name}
+		# --- too many products going off sale at once ---
+		limit = cint(settings.max_zero_outs)
+		if limit > 0 and stats["zero_outs"] > limit:
+			plan, n = hold_zero_outs(plan)
+			stats["stock_changes"] -= n
+			notes.append("{0} products would go to zero (limit {1}): these were left on the website and need checking. "
+				"Everything else was sent. Raise Max Zero-Outs, or set it to 0 for no limit, if they are real.".format(n, limit))
 
-		if len(plan) > cint(settings.max_updates_per_run):
-			_finish(log, "Aborted", stats, start, plan_only=True,
-				error="Planned changes {0} exceed max_updates_per_run {1}. Nothing sent.".format(
-					len(plan), settings.max_updates_per_run))
-			return {"status": "Aborted", "log": log.name}
+		# --- batch ---
+		plan.sort(key=_send_order)
+		batch = cint(settings.max_updates_per_run)
+		deferred = max(0, len(plan) - batch) if batch > 0 else 0
+		to_send = plan[:batch] if deferred else plan
 
-		# --- dry run ---
 		if settings.dry_run:
-			_finish(log, "Dry Run", stats, start, plan=plan)
+			_finish(log, "Dry Run", stats, start, plan=plan, error="\n".join(notes + info))
 			_advance_success_stamp(settings, sync_type)
 			return {"status": "Dry Run", "log": log.name, "planned": len(plan)}
 
-		# --- execute ---
-		result = _execute(settings, plan, stats)
-		final = "Failed" if result["failed"] and not result["ok"] else ("Partial" if result["failed"] else "Success")
-		_finish(log, final, stats, start, plan=plan, error=result.get("error"))
-		if final in ("Success", "Partial"):
+		result = _execute(settings, to_send, lock)
+		deferred += result["not_sent"]
+		if deferred:
+			notes.append("{0} change(s) left for the next run, in about {1} minutes.".format(deferred, RETRY_MINUTES))
+		nothing_worked = result["failed"] and not result["ok"]
+		final = "Failed" if nothing_worked else ("Partial" if result["failed"] or notes else "Success")
+		if result["error"]:
+			notes.append(result["error"])
+
+		used = 0
+		if nothing_worked or result["tripped"] or retry:
+			used = _schedule_retry()
+		else:
+			_stamp({"retry_count": 0})
+			if deferred:
+				_schedule_retry(count_it=False)
+		stats["failed"] = result["failed"]
+		_finish(log, final, stats, start, plan=to_send, error="\n".join(notes + info), alert=used in (0, MAX_QUICK_RETRIES))
+		if not nothing_worked:
 			_advance_success_stamp(settings, sync_type)
 		return {"status": final, "log": log.name, "sent": result["ok"], "failed": result["failed"]}
 
@@ -419,28 +588,31 @@ def run_sync(sync_type="Incremental"):
 		msg = frappe.get_traceback()
 		frappe.log_error(msg, "CSCart Sync failed")
 		try:
-			log.reload()
-			log.status = "Failed"
-			log.finished_on = now_datetime()
-			log.errors = msg[:5000]
-			log.save(ignore_permissions=True)
-			frappe.db.commit()
-			_alert(log, "Failed")
+			used = _schedule_retry()
+			if log:
+				_finish(log, "Failed", stats, start, error="\n".join(notes + [msg[-4000:]]), alert=used in (0, MAX_QUICK_RETRIES))
 		except Exception:
-			pass
+			frappe.log_error(frappe.get_traceback(), "CSCart Sync: could not close the log")
 		return {"status": "Failed", "error": str(e)}
 	finally:
-		_release_lock()
+		lock.release()
 
 
-def _execute(settings, plan, stats):
+def _execute(settings, plan, lock):
 	client = api.get_client(settings)
-	ok = 0
-	failed = 0
-	consecutive = 0
-	errors = []
+	ok = failed = consecutive = done = 0
+	errors, tripped = [], False
+	began = time.monotonic()
 
 	for i, action in enumerate(plan):
+		try:
+			lock.heartbeat()
+		except LockLost:
+			frappe.db.commit()  # keep what was already sent
+			raise
+		if time.monotonic() - began > SEND_BUDGET:
+			break
+		done += 1
 		try:
 			if action["action"] == "create":
 				resp = client.create_product(action["payload"])
@@ -454,21 +626,26 @@ def _execute(settings, plan, stats):
 			consecutive = 0
 		except Exception as e:
 			failed += 1
-			consecutive += 1
-			errmsg = "{0} ({1}): {2}".format(action["item_code"], action.get("product_id"), e)
-			errors.append(errmsg)
+			# A product that no longer exists says nothing about the store's health.
+			if getattr(e, "status_code", None) != 404:
+				consecutive += 1
+			errors.append("{0} ({1}): {2}".format(action["item_code"], action.get("product_id"), e))
 			if action.get("product_id"):
 				frappe.db.set_value("CSCart Product Map", action["product_id"], "last_error",
 					str(e)[:500], update_modified=False)
 			if consecutive >= MAX_CONSECUTIVE_FAILURES:
+				tripped = True
 				errors.append("Circuit breaker: stopped after {0} consecutive failures.".format(consecutive))
 				break
 
-		if (i + 1) % COMMIT_EVERY == 0:
+		# A status change is committed at once: losing the oos_disabled flag in a crash
+		# would leave that product disabled for good.
+		if (i + 1) % COMMIT_EVERY == 0 or "status" in action["payload"]:
 			frappe.db.commit()
 
 	frappe.db.commit()
-	return {"ok": ok, "failed": failed, "error": "\n".join(errors[:200]) if errors else None}
+	return {"ok": ok, "failed": failed, "tripped": tripped, "not_sent": len(plan) - done,
+		"error": "\n".join(errors[:200]) if errors else None}
 
 
 def _update_map_after_send(action):
@@ -507,7 +684,7 @@ def _upsert_map_after_create(product_id, action):
 	}).insert(ignore_permissions=True)
 
 
-def _finish(log, status, stats, start, plan=None, plan_only=False, error=None):
+def _finish(log, status, stats, start, plan=None, error=None, alert=True):
 	log.reload()
 	log.status = status
 	log.finished_on = now_datetime()
@@ -516,6 +693,7 @@ def _finish(log, status, stats, start, plan=None, plan_only=False, error=None):
 	log.price_changes = stats.get("price_changes", 0)
 	log.disabled = stats.get("disabled", 0)
 	log.created = stats.get("created", 0)
+	log.failed = stats.get("failed", 0)
 	log.unmatched_erp_items = stats.get("unmatched_erp_items", 0)
 	if plan is not None:
 		log.planned_changes = len(plan)
@@ -524,7 +702,7 @@ def _finish(log, status, stats, start, plan=None, plan_only=False, error=None):
 		log.errors = error[:5000]
 	log.save(ignore_permissions=True)
 	frappe.db.commit()
-	if status in ("Failed", "Aborted"):
+	if alert and (status in ("Failed", "Aborted") or (status == "Partial" and error)):
 		_alert(log, status)
 
 
@@ -533,6 +711,16 @@ def _alert(log, status):
 	email = (frappe.db.get_single_value("CSCart Integration Settings", "alert_email") or "").strip()
 	if not email:
 		return
+	# The same problem every run is one email, not one per run. Numbers are ignored
+	# so "74 products" and "75 products" count as the same problem.
+	same = re.sub(r"\d+", "#", "{0}|{1}".format(status, (log.errors or "")[:300]))
+	key = "cscart_alert:" + uuid.uuid5(uuid.NAMESPACE_OID, same).hex
+	try:
+		cache = frappe.cache()
+		if not cache.set(cache.make_key(key), 1, nx=True, ex=ALERT_EVERY):
+			return
+	except Exception:
+		pass
 	try:
 		frappe.sendmail(
 			recipients=[email],
@@ -556,6 +744,7 @@ def _summarize_plan(plan):
 			"sku": a.get("sku"),
 			"kind": a.get("kind"),
 			"payload": a["payload"],
+			**({"price_rule": a["price_rule"]} if a.get("price_rule") else {}),
 		}
 		for a in plan[:CHANGES_CAP]
 	]
@@ -575,39 +764,26 @@ def _advance_success_stamp(settings, sync_type):
 
 def run_map_refresh():
 	"""Standalone product-map refresh, wrapped in its own log + lock."""
-	if not _acquire_lock():
+	lock = RunLock()
+	if not lock.acquire():
 		return {"skipped": "another run is in progress"}
-	start = time.monotonic()
-	log = frappe.get_doc({
-		"doctype": "CSCart Sync Log",
-		"sync_type": "Map Refresh",
-		"status": "Running",
-		"started_on": now_datetime(),
-	}).insert(ignore_permissions=True)
-	frappe.db.commit()
+	start, log, notes = time.monotonic(), None, []
 	try:
-		notes = {}
-		result = refresh_product_map(notes)
-		log.reload()
-		log.status = "Success"
-		log.finished_on = now_datetime()
-		log.duration_sec = round(time.monotonic() - start, 1)
+		fail_abandoned_logs()
+		log = _new_log("Map Refresh")
+		result = refresh_product_map(notes, lock.heartbeat)
 		log.changes = json.dumps(result, indent=2)
 		log.save(ignore_permissions=True)
-		frappe.db.commit()
-		return {"status": "Success", **result}
+		_finish(log, "Partial" if notes else "Success", {}, start, error="\n".join(notes), alert=False)
+		return {"status": log.status, **result}
 	except Exception as e:
 		frappe.db.rollback()
 		frappe.log_error(frappe.get_traceback(), "CSCart Map Refresh failed")
-		log.reload()
-		log.status = "Failed"
-		log.finished_on = now_datetime()
-		log.errors = frappe.get_traceback()[:5000]
-		log.save(ignore_permissions=True)
-		frappe.db.commit()
+		if log:
+			_finish(log, "Failed", {}, start, error=frappe.get_traceback())
 		return {"status": "Failed", "error": str(e)}
 	finally:
-		_release_lock()
+		lock.release()
 
 
 def cleanup_logs():

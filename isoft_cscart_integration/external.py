@@ -8,15 +8,22 @@ Each external source is another Frappe/ERPNext site. We read its Bin quantities
 over the standard REST resource API using token auth (api_key:api_secret), sum
 actual_qty per item_code, and merge per the source's Merge Mode.
 
-A remote that is unreachable or misconfigured is skipped (logged) — it never
-breaks the sync or silently zeroes out local stock.
+Reliability
+-----------
+* A reply is only trusted after `check_reply`: empty, or far smaller than the last
+  good one, counts as a failure — never as "everything is at zero".
+* Every good reply the background jobs fetch is saved in CSCart Source Cache
+  (database, with a timestamp), so it survives a Redis flush or restart.
+* A failed source puts a *hold* on the items it supplies (see `is_held`); the sync
+  leaves those products untouched and carries on with the rest.
 """
 
+import hashlib
 import json
 
 import frappe
 import requests
-from frappe.utils import flt
+from frappe.utils import cint, flt, get_datetime, now_datetime
 
 PAGE = 2000
 TIMEOUT = 30
@@ -133,71 +140,189 @@ def enabled_sources(settings):
 	return [s for s in (settings.get("external_sources") or []) if s.get("enabled")]
 
 
-CACHE_TTL = 7 * 24 * 3600
-FRESH_TTL = 300  # serve a recently fetched result without hitting the remote again
+FRESH_TTL = 300   # reuse a recently fetched result without hitting the remote again
+FAIL_TTL = 60     # page views: do not wait on a dead remote again within a minute
+MAX_DROP = 0.30   # a reply this much smaller than the last good one is rejected
+MIN_BASELINE = 20  # below this, a percentage drop is noise
+LAST_KNOWN_MAX_HOURS = 24  # "Use last known values" refuses anything older
+SKIP, HOLD, LAST_KNOWN, LOCAL_ONLY = (
+	"Skip the run", "Hold its items", "Use last known values", "Use local only")
+ALL = "*"  # hold every item the source could supply (no last good values to narrow it)
 
 
-def _cache_key(name):
-	return "cscart_extqty:" + (name or "")
+class BadReply(ValueError):
+	"""The source answered, but the answer cannot be trusted."""
 
+
+# ---- last good values (database) ------------------------------------------
+
+def _fingerprint(src):
+	"""Changes when the source is pointed somewhere else, so an old baseline is
+	never compared with a different catalogue."""
+	parts = [src.get("source_type") or "ERPNext", (src.get("base_url") or "").strip().rstrip("/")]
+	if parts[0] != "Stylus":
+		parts += sorted(_lines(src.get("warehouses")))
+	return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _size(qtys):
+	return len(qtys), sum(1 for q in qtys.values() if flt(q) > 0)
+
+
+def baseline(src):
+	"""Size of the last good reply: {item_count, in_stock_count, fetched_on} or None."""
+	row = frappe.db.get_value("CSCart Source Cache", src.get("source_name"),
+		["fingerprint", "item_count", "in_stock_count", "fetched_on"], as_dict=True)
+	return row if row and row.fingerprint == _fingerprint(src) else None
+
+
+def last_good(src):
+	"""{qtys, fetched_on} of the last good reply, or None."""
+	row = baseline(src)
+	if not row:
+		return None
+	try:
+		data = json.loads(frappe.db.get_value("CSCart Source Cache", src.get("source_name"), "data") or "{}")
+	except ValueError:
+		return None
+	return {"qtys": data, "fetched_on": row.fetched_on} if data else None
+
+
+def save_last_good(src, qtys):
+	"""Store a checked reply. Background jobs only; the caller commits."""
+	name = src.get("source_name")
+	rows, in_stock = _size(qtys)
+	values = {
+		"fingerprint": _fingerprint(src), "fetched_on": now_datetime(),
+		"item_count": rows, "in_stock_count": in_stock,
+		"data": json.dumps(qtys, separators=(",", ":")), "last_error": None,
+	}
+	if frappe.db.exists("CSCart Source Cache", name):
+		frappe.db.set_value("CSCart Source Cache", name, values)
+	else:
+		frappe.get_doc(dict(values, doctype="CSCart Source Cache", source_name=name)).insert(ignore_permissions=True)
+
+
+def check_reply(src, qtys):
+	"""Raise BadReply unless the reply looks like a real catalogue."""
+	rows, in_stock = _size(qtys)
+	if not rows:
+		raise BadReply("returned an empty list")
+	base = baseline(src)
+	if not base:
+		return
+	for label, now, before in (("items", rows, cint(base.item_count)), ("items in stock", in_stock, cint(base.in_stock_count))):
+		if before >= MIN_BASELINE and now < before * (1 - MAX_DROP):
+			raise BadReply("returned {0} {1}, down from {2} on {3} — if this is real, press Accept on the source".format(
+				now, label, before, str(base.fetched_on)[:16]))
+
+
+# ---- fetching --------------------------------------------------------------
 
 def _fresh_key(name):
 	return "cscart_extqty_fresh:" + (name or "")
 
 
-def _cache_set(name, qtys):
-	try:
-		frappe.cache().set_value(_cache_key(name), qtys, expires_in_sec=CACHE_TTL)
-	except Exception:
-		pass
+def _fail_key(name):
+	return "cscart_extqty_fail:" + (name or "")
 
 
-def _cache_get(name):
-	try:
-		return frappe.cache().get_value(_cache_key(name))
-	except Exception:
-		return None
-
-
-def _fresh_set(name, qtys):
-	try:
-		frappe.cache().set_value(_fresh_key(name), qtys, expires_in_sec=FRESH_TTL)
-	except Exception:
-		pass
-
-
-def _fresh_get(name):
+def _redis_get(key):
 	try:
 		# expires=True so an expired key is treated as a miss (not memoised stale).
-		return frappe.cache().get_value(_fresh_key(name), expires=True)
+		return frappe.cache().get_value(key, expires=True)
 	except Exception:
 		return None
 
 
-def source_qty(src, use_last_known=False):
-	"""Return (qtys, error). A result fetched within FRESH_TTL seconds is reused
-	without hitting the remote (so repeated searches/refreshes and the two reads
-	within one sync are cheap). On success caches the result; on failure returns
-	the last cached values when use_last_known, else an empty dict + the error."""
+def _redis_set(key, value, ttl):
+	try:
+		frappe.cache().set_value(key, value, expires_in_sec=ttl)
+	except Exception:
+		pass
+
+
+def forget(name):
+	"""Drop the short-lived Redis copies for a source."""
+	for key in (_fresh_key(name), _fail_key(name)):
+		try:
+			frappe.cache().delete_value(key)
+		except Exception:
+			pass
+
+
+def source_qty(src, live=False):
+	"""Return (qtys, error). Page views reuse a result up to FRESH_TTL old (and a
+	failure up to FAIL_TTL old). live=True (the sync) always asks the source, and
+	saves a good reply as the new last good values."""
 	name = src.get("source_name")
-	fresh = _fresh_get(name)
-	if fresh is not None:
-		return fresh, None
+	if not live:
+		fresh = _redis_get(_fresh_key(name))
+		if fresh is not None:
+			return fresh, None
+		failed = _redis_get(_fail_key(name))
+		if failed:
+			return {}, failed
 	try:
 		qtys = fetch_source_qty(_source_config(src))
-		_cache_set(name, qtys)
-		_fresh_set(name, qtys)
-		return qtys, None
+		check_reply(src, qtys)
 	except Exception as e:
-		frappe.log_error(
-			"External stock source '{0}' failed: {1}".format(name, e),
-			"CSCart external stock",
-		)
-		if use_last_known:
-			cached = _cache_get(name)
-			if cached is not None:
-				return cached, None
+		frappe.log_error("External stock source '{0}' failed: {1}".format(name, e), "CSCart external stock")
+		if live and frappe.db.exists("CSCart Source Cache", name):
+			frappe.db.set_value("CSCart Source Cache", name, "last_error", str(e)[:500], update_modified=False)
+		_redis_set(_fail_key(name), str(e)[:500], FAIL_TTL)
 		return {}, str(e)
+	forget(name)
+	_redis_set(_fresh_key(name), qtys, FRESH_TTL)
+	if live:
+		save_last_good(src, qtys)
+	return qtys, None
+
+
+def collect(settings, live=False):
+	"""Read every enabled source once. Returns a list of entries:
+
+	name, src, qtys ....... what to calculate with (the last good values if it failed)
+	error ................. why it failed, or None
+	hold .................. None, or {item_code: last good qty} / ALL whose products
+	                        must be left untouched while the source is down
+	as_of ................. timestamp when qtys are last good values, else None
+	"""
+	mode = settings.get("external_fail_mode") or SKIP
+	out = []
+	for src in enabled_sources(settings):
+		qtys, err = source_qty(src, live)
+		entry = {"name": src.get("source_name") or "External", "src": src, "qtys": qtys,
+			"error": err, "hold": None, "as_of": None}
+		if err and mode != LOCAL_ONLY:
+			last = last_good(src)
+			if last:
+				entry["qtys"], entry["as_of"] = last["qtys"], last["fetched_on"]
+				age_h = (now_datetime() - get_datetime(last["fetched_on"])).total_seconds() / 3600.0
+				if not (mode == LAST_KNOWN and age_h <= LAST_KNOWN_MAX_HOURS):
+					entry["hold"] = last["qtys"]
+			else:
+				entry["hold"] = ALL
+		out.append(entry)
+	return out
+
+
+def is_held(entries, code, local_qty, items_meta=None):
+	"""Name of the failed source this item's stock depends on, or None."""
+	for e in entries:
+		hold = e["hold"]
+		if hold is None:
+			continue
+		if "scope" not in e:
+			e["scope"] = source_scope(e["src"], items_meta)
+		if e["scope"] and not e["scope"](code):
+			continue
+		mode = e["src"].get("merge_mode") or "Add on top"
+		if mode.startswith("Fill") and flt(local_qty) != 0:
+			continue  # we have our own stock: this source adds nothing
+		if hold == ALL or (code in hold if mode.startswith("Replace") else flt(hold.get(code)) != 0):
+			return e["name"]
+	return None
 
 
 def _lines(value):
@@ -247,42 +372,27 @@ def source_scope(src, items_meta=None):
 	return ok
 
 
-def per_source_qty(settings, items_meta=None):
-	"""Return [{name, qtys, error}] for each enabled source (for display),
-	with each source's qty limited to its scope."""
-	use_last = (settings.get("external_fail_mode") == "Use last known values")
+def per_source_qty(settings, items_meta=None, entries=None):
+	"""Return [{name, qtys, error}] for each enabled source, with each source's
+	qty limited to its scope."""
 	out = []
-	for src in enabled_sources(settings):
-		qtys, err = source_qty(src, use_last)
-		scope = source_scope(src, items_meta)
-		if scope:
-			qtys = {c: q for c, q in qtys.items() if scope(c)}
-		out.append({"name": src.get("source_name") or "External", "qtys": qtys, "error": err})
+	for e in (collect(settings) if entries is None else entries):
+		scope = source_scope(e["src"], items_meta)
+		qtys = {c: q for c, q in e["qtys"].items() if scope(c)} if scope else e["qtys"]
+		out.append({"name": e["name"], "qtys": qtys, "error": e["error"]})
 	return out
 
 
-def merge_external(settings, base, failures=None, items_meta=None):
-	"""Merge every enabled external source into `base` (item_code -> raw qty).
-
-	Each source only contributes for items within its scope (item / brand /
-	item group). A source that fails is recorded in `failures` and dropped;
-	with fail mode "Use last known values" it falls back to cached numbers.
-	"""
-	sources = enabled_sources(settings)
-	if not sources:
-		return base
-
-	use_last = (settings.get("external_fail_mode") == "Use last known values")
+def merge_external(settings, base, failures=None, items_meta=None, entries=None):
+	"""Merge every enabled external source into `base` (item_code -> raw qty),
+	within each source's scope. Names of failed sources go to `failures`."""
 	merged = dict(base)
-	for src in sources:
-		ext, err = source_qty(src, use_last)
-		if err:
-			if failures is not None:
-				failures.append(src.get("source_name") or "External")
-			continue
-		scope = source_scope(src, items_meta)
-		mode = src.get("merge_mode") or "Add on top"
-		for code, qty in ext.items():
+	for e in (collect(settings) if entries is None else entries):
+		if e["error"] and failures is not None:
+			failures.append(e["name"])
+		scope = source_scope(e["src"], items_meta)
+		mode = e["src"].get("merge_mode") or "Add on top"
+		for code, qty in e["qtys"].items():
 			if scope and not scope(code):
 				continue
 			if mode.startswith("Add"):

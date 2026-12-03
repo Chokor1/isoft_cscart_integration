@@ -75,7 +75,7 @@ def _expand_item_groups(names):
 # Eligible items
 # ---------------------------------------------------------------------------
 
-def eligible_items(settings):
+def eligible_items(settings, disabled_only=False):
 	"""Return a dict: item_code -> {item_name, brand, item_group, disabled, sku, sku_normalized}.
 
 	Honours the item / brand / item-group filters and skip_disabled_items.
@@ -84,7 +84,9 @@ def eligible_items(settings):
 	sku_field = settings.sku_field or "item_code"
 
 	filters = {"is_stock_item": 1, "has_variants": 0}
-	if settings.skip_disabled_items:
+	if disabled_only:
+		filters["disabled"] = 1
+	elif settings.skip_disabled_items:
 		filters["disabled"] = 0
 
 	# --- item group filter ---
@@ -169,7 +171,7 @@ def local_raw_quantities(settings, item_codes=None):
 	return local
 
 
-def erp_quantities(settings, item_codes=None, failures=None, items_meta=None):
+def erp_quantities(settings, item_codes=None, failures=None, items_meta=None, entries=None):
 	"""Return item_code -> integer web-sellable qty (floored at 0).
 
 	Local warehouse qty plus any enabled External Stock Sources, merged per each
@@ -180,7 +182,7 @@ def erp_quantities(settings, item_codes=None, failures=None, items_meta=None):
 
 	safety = float(settings.safety_stock or 0)
 	local = local_raw_quantities(settings, item_codes)
-	combined = external.merge_external(settings, local, failures, items_meta)
+	combined = external.merge_external(settings, local, failures, items_meta, entries)
 
 	out = {}
 	for item_code, qty in combined.items():

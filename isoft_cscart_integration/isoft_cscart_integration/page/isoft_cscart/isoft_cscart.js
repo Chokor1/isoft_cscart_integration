@@ -3,7 +3,7 @@
 //
 // ISOFT CS-Cart integration console. One page drives everything: connection,
 // what to sync, the product map, a preview of the next run, the run logs and
-// the price holds. Styled after ISOFT Invenza (Inter + slate/blue palette).
+// the sync logs. Styled after ISOFT Invenza (Inter + slate/blue palette).
 // The backend doctypes are storage only; users live here.
 
 frappe.pages["isoft-cscart"].on_page_load = function (wrapper) {
@@ -87,7 +87,6 @@ class CSCartConsole {
 			["settings", "fa-sliders", __("Settings")],
 			["preview", "fa-table", __("Preview")],
 			["logs", "fa-list-alt", __("Logs")],
-			["holds", "fa-hand-paper-o", __("Price Holds")],
 		];
 		const $nav = this.$body.find(".cs-nav");
 		tabs.forEach(([key, icon, label]) => {
@@ -121,7 +120,6 @@ class CSCartConsole {
 		else if (this.tab === "settings") this.render_settings($c);
 		else if (this.tab === "preview") this.render_preview($c);
 		else if (this.tab === "logs") this.render_logs($c);
-		else if (this.tab === "holds") this.render_holds($c);
 	}
 
 	// -------------------------------------------------------------------
@@ -135,7 +133,6 @@ class CSCartConsole {
 			${mode}
 			${pill(s.sync_stock, __("Stock"))}
 			${pill(s.sync_price, __("Price"))}
-			${d.pending_holds ? `<span class="cs-pill warn">${d.pending_holds} ${__("holds")}</span>` : ""}
 			${this.state.running ? `<span class="cs-pill run"><i class="fa fa-spinner fa-spin"></i> ${__("Running")}</span>` : ""}
 		`);
 	}
@@ -162,7 +159,6 @@ class CSCartConsole {
 				${card("fa-cubes", frappe.utils.escape_html(String(d.total_map)), __("Products in Map"), "blue")}
 				${card("fa-link", String(d.matched), __("Matched to Item"), "green")}
 				${card("fa-unlink", String(d.unmatched_site), __("Site-only (no Item)"), "amber")}
-				${card("fa-hand-paper-o", String(d.pending_holds), __("Pending Price Holds"), "red")}
 				${card("fa-magic", String(d.created_by_sync), __("Created by Sync"), "slate")}
 				${card("fa-clock-o", this.fmt_dt(s.last_sync_on), __("Last Sync"), "slate")}
 			</div>
@@ -232,8 +228,8 @@ class CSCartConsole {
 		const match = section(__("Matching & Safety"));
 		this.add_control(match, "sku_field", "Data", __("SKU Field (Item)"), s.sku_field);
 		this.add_control(match, "update_disabled_products", "Check", __("Also update products disabled on site"), s.update_disabled_products);
-		this.add_control(match, "max_zero_outs", "Int", __("Max Zero-Outs (abort guard)"), s.max_zero_outs);
-		this.add_control(match, "max_updates_per_run", "Int", __("Max Updates per Run (abort guard)"), s.max_updates_per_run);
+		this.add_control(match, "max_zero_outs", "Int", __("Max Zero-Outs per Run (0 = no limit)"), s.max_zero_outs);
+		this.add_control(match, "max_updates_per_run", "Int", __("Max Updates per Run (0 = no limit)"), s.max_updates_per_run);
 
 		const filt = section(__("Filters"));
 		this.add_control(filt, "item_filter_type", "Select", __("Item Filter"), s.item_filter_type, null, "Exclude\nInclude Only");
@@ -353,7 +349,6 @@ class CSCartConsole {
 					<td class="cs-num">${l.duration_sec || 0}s</td>
 					<td class="cs-num">${l.stock_changes || 0}</td>
 					<td class="cs-num">${l.price_changes || 0}</td>
-					<td class="cs-num">${l.price_held || 0}</td>
 					<td class="cs-num">${l.created || 0}</td>
 					<td class="cs-num ${l.failed ? "cs-diff" : ""}">${l.failed || 0}</td>
 				</tr>`).join("");
@@ -361,7 +356,7 @@ class CSCartConsole {
 				<div class="cs-table-wrap"><table class="cs-table cs-table-click">
 					<thead><tr>
 						<th>${__("Log")}</th><th>${__("Type")}</th><th>${__("Status")}</th><th>${__("Started")}</th><th>${__("Time")}</th>
-						<th>${__("Stock")}</th><th>${__("Price")}</th><th>${__("Held")}</th><th>${__("Created")}</th><th>${__("Failed")}</th>
+						<th>${__("Stock")}</th><th>${__("Price")}</th><th>${__("Created")}</th><th>${__("Failed")}</th>
 					</tr></thead>
 					<tbody>${rows || `<tr><td colspan="10" class="cs-hint">${__("No runs yet.")}</td></tr>`}</tbody>
 				</table></div>
@@ -382,44 +377,6 @@ class CSCartConsole {
 				</div>
 			`);
 			dlg.show();
-		});
-	}
-
-	// ===================================================================
-	// PRICE HOLDS
-	// ===================================================================
-	render_holds($c) {
-		this.call("get_price_holds", {}).then((holds) => {
-			const rows = (holds || []).map((h) => `
-				<tr data-hold="${h.name}">
-					<td>${frappe.utils.escape_html(h.item_code)}</td>
-					<td>${frappe.utils.escape_html(h.product_id || "")}</td>
-					<td class="cs-num">${h.old_price}</td>
-					<td class="cs-num">${h.new_price}</td>
-					<td class="cs-num cs-diff">${h.change_pct}%</td>
-					<td><span class="cs-badge cs-hold-${h.status}">${h.status}</span></td>
-					<td class="cs-hold-actions">
-						${h.status !== "Approved" ? `<button class="cs-btn cs-btn-mini cs-ok" data-set="Approved">${__("Approve")}</button>` : ""}
-						${h.status !== "Rejected" ? `<button class="cs-btn cs-btn-mini cs-no" data-set="Rejected">${__("Reject")}</button>` : ""}
-					</td>
-				</tr>`).join("");
-			$c.html(`
-				<div class="cs-table-wrap"><table class="cs-table">
-					<thead><tr>
-						<th>${__("Item")}</th><th>${__("Product ID")}</th><th>${__("Old")}</th><th>${__("New")}</th>
-						<th>${__("Change")}</th><th>${__("Status")}</th><th>${__("Action")}</th>
-					</tr></thead>
-					<tbody>${rows || `<tr><td colspan="7" class="cs-hint">${__("No price holds.")}</td></tr>`}</tbody>
-				</table></div>
-			`);
-			$c.find("button[data-set]").on("click", (e) => {
-				const $btn = $(e.currentTarget);
-				const name = $btn.closest("tr").data("hold");
-				this.call("set_price_hold_status", { name, status: $btn.data("set") }).then(() => {
-					frappe.show_alert({ message: __("Updated"), indicator: "green" });
-					this.render_holds($c);
-				});
-			});
 		});
 	}
 
@@ -531,9 +488,9 @@ class CSCartConsole {
 .cs-row-unmatched { background:#fffbeb; }
 .cs-action { color:var(--cs-accent); font-weight:600; }
 .cs-badge { font-size:0.68rem; font-weight:700; padding:2px 7px; border-radius:5px; background:#f1f5f9; color:#475569; }
-.cs-st-A,.cs-hold-Approved,.cs-log-Success { background:#dcfce7; color:#15803d; }
-.cs-st-D,.cs-hold-Rejected,.cs-log-Failed,.cs-log-Aborted { background:#fee2e2; color:#b91c1c; }
-.cs-st-H,.cs-hold-Pending,.cs-log-DryRun { background:#fef3c7; color:#b45309; }
+.cs-st-A,.cs-log-Success { background:#dcfce7; color:#15803d; }
+.cs-st-D,.cs-log-Failed,.cs-log-Aborted { background:#fee2e2; color:#b91c1c; }
+.cs-st-H,.cs-log-DryRun { background:#fef3c7; color:#b45309; }
 .cs-log-Partial { background:#fef3c7; color:#b45309; } .cs-log-Running { background:#dbeafe; color:#1d4ed8; }
 .cs-hint { padding:24px; text-align:center; color:var(--cs-muted); font-size:0.85rem; }
 .cs-pre { background:#0f172a; color:#e2e8f0; padding:14px; border-radius:8px; font-size:0.75rem; max-height:360px; overflow:auto; white-space:pre-wrap; }

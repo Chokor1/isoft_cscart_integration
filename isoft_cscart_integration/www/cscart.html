@@ -236,6 +236,11 @@
 	.ext-card .fld.wide{grid-column:1/-1;}
 	.ext-status{margin-top:10px;font-size:.8rem;min-height:1em;}
 	.ext-scope{margin-top:14px;padding-top:14px;border-top:1px dashed var(--line);}
+	.sel-c{width:34px;text-align:center;} .sel-c input{width:15px;height:15px;cursor:pointer;vertical-align:middle;}
+	.tbl tbody tr.picked td{background:var(--accent-soft);}
+	.btn.danger{background:var(--red);border-color:var(--red);color:#fff;} .btn.danger:hover{filter:brightness(1.08);color:#fff;}
+	.note{border:1px solid var(--line);background:var(--surface);border-radius:var(--r-sm);padding:10px 14px;font-size:.82rem;color:var(--ink-2);margin-bottom:14px;line-height:1.5;}
+	.del-list{max-height:34vh;overflow:auto;border:1px solid var(--line);border-radius:var(--r-sm);margin:12px 0;}
 	.rule-n{font-size:.72rem;font-weight:700;color:var(--muted);min-width:22px;}
 	.rule-calc{font-size:.76rem;color:var(--ink-3);margin-top:5px;font-variant-numeric:tabular-nums;}
 	.rule-calc.bad{color:var(--red);font-weight:600;}
@@ -320,6 +325,7 @@
 	const TABS = [
 		["dashboard","fa-gauge-high","Dashboard","CS-Cart storefront integration"],
 		["products","fa-boxes-stacked","Products","Website items · matched to ERP · stock"],
+		["website-only","fa-globe","Website Only","On the website, but not in the ERP"],
 		["stylus","fa-industry","Stylus","Stylus catalogue · stock & price"],
 		["settings","fa-sliders","Settings","Connection, stock source and filters"],
 		["logs","fa-rectangle-list","Logs","Every sync run"],
@@ -347,7 +353,7 @@
 		catch(e){ $("canvas").innerHTML = '<div class="empty"><i class="fa-solid fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'; }
 	}
 
-	const ROUTES = ["dashboard","products","stylus","settings","logs"];
+	const ROUTES = ["dashboard","products","website-only","stylus","settings","logs"];
 	function switchTab(tab){ location.hash = "#/"+tab; }   // -> hashchange -> route()
 	function navItem(code){ location.hash = "#/item/"+encodeURIComponent(code); }
 	function route(){
@@ -361,6 +367,7 @@
 		render();
 	}
 
+	function parts2(){ return (location.hash||"").replace(/^#\/?/,"").split("/")[1]||""; }
 	function render(){
 		if(!State.data) return;
 		const meta = TABS.find(t=>t[0]===State.tab);
@@ -370,6 +377,7 @@
 		const c = $("canvas"); c.style.animation="none"; c.offsetHeight; c.style.animation="";
 		if(State.tab==="dashboard") renderDash(c);
 		else if(State.tab==="products") renderProducts(c);
+		else if(State.tab==="website-only") renderSiteOnly(c, parts2());
 		else if(State.tab==="stylus") renderStylus(c);
 		else if(State.tab==="settings") renderSettings(c);
 		else if(State.tab==="logs") renderLogs(c);
@@ -397,7 +405,7 @@
 			'<div class="stats">'+
 				stat("fa-boxes-stacked","blue",d.total_map,"Products in Map")+
 				stat("fa-link","green",d.matched,"Matched to Item")+
-				stat("fa-link-slash","amber",d.unmatched_site,"Unmatched (no ERP Item)")+
+				stat("fa-link-slash","amber",d.unmatched_site,"Unmatched (not synced)")+
 				stat("fa-warehouse","sky",d.warehouses_selected,"Warehouses Selected")+
 				stat("fa-wand-magic-sparkles","slate",d.created_by_sync,"Created by Sync")+
 				stat("fa-clock","slate",fmtDt(s.last_sync_on),"Last Sync")+
@@ -420,14 +428,14 @@
 		sync_frequency:["Every 5 Minutes","Every 15 Minutes","Every 30 Minutes","Hourly","Every 6 Hours","Daily"],
 		qty_basis:["Actual Qty","Actual Qty - Reserved Qty","Projected Qty"],
 		filt:["Exclude","Include Only"],
-		extfail:["Skip the run","Use last known values","Use local only"],
+		extfail:["Hold its items","Skip the run","Use last known values","Use local only"],
 	};
 	const SCHEMA = [
 		{t:"Connection",i:"fa-plug",f:[["store_url","text","Store URL","https://itec.co.ao"],["api_user","text","API User (admin email)"],["api_key","password","API Key"],["verify_ssl","toggle","Verify SSL"],["request_timeout","int","Request Timeout (s)"]]},
-		{t:"Sync Mode & Schedule",i:"fa-toggle-on",f:[["enabled","toggle","Enabled (run automatically)"],["dry_run","toggle","Dry Run (never writes to the store)"],["sync_stock","toggle","Sync Stock"],["sync_frequency","select","Sync Frequency","sync_frequency"],["refresh_map_each_run","toggle","Refresh map on every run (re-read store, then push) — recommended"],["external_fail_mode","select","If an external source is unreachable","extfail"],["alert_email","text","Alert Email (on failed/aborted run)"]]},
+		{t:"Sync Mode & Schedule",i:"fa-toggle-on",f:[["enabled","toggle","Enabled (run automatically)"],["dry_run","toggle","Dry Run (never writes to the store)"],["sync_stock","toggle","Sync Stock"],["sync_frequency","select","Sync Frequency","sync_frequency"],["refresh_map_each_run","toggle","Refresh map on every run (re-read store, then push) — recommended"],["external_fail_mode","select","If an external source is unreachable","extfail"],["alert_email","text","Alert Email (failed, aborted or partial run)"]]},
 		{t:"Stock Source",i:"fa-warehouse",d:"Pick the warehouse(s) whose quantity feeds the website. Group warehouses roll up all their children.",f:[["warehouses","whtable","Warehouses to fetch stock from"],["qty_basis","select","Quantity Basis","qty_basis"],["safety_stock","float","Safety Stock (subtracted per item)"]]},
 		{t:"Item Filters",i:"fa-filter",d:"Per dimension: <b>Include Only</b> = sync just these · <b>Exclude</b> = sync everything except these · leave empty for no restriction. Item, Brand and Item Group filters combine.",f:[["item_filter_type","select","By Item","filt"],["items","multilink","Items","Item|item_code"],["brand_filter_type","select","By Brand","filt"],["brands","multilink","Brands","Brand|name"],["item_group_filter_type","select","By Item Group","filt"],["item_groups","multilink","Item Groups","Item Group|name"],["skip_disabled_items","toggle","Skip disabled items"]]},
-		{t:"Advanced (Price, Create & Guards)",i:"fa-gear",adv:true,f:[["sync_price","toggle","Sync Price"],["sync_disable","toggle","Disable on site when disabled in ERP"],["disable_out_of_stock","toggle","Auto-disable at 0 stock, re-enable on restock"],["create_products","toggle","Create new products"],["price_list","link","Selling Price List","Price List|name"],["price_rounding","int","Price Rounding (decimals)"],["never_send_zero_price","toggle","Never send zero / missing price"],["new_product_category_id","int","New Product Category ID"],["new_product_tax_id","int","New Product Tax ID"],["new_product_name_field","text","Name Field"],["sku_field","text","SKU Field (Item)"],["update_disabled_products","toggle","Also update products disabled on site"],["max_zero_outs","int","Max Zero-Outs (abort guard)"],["max_updates_per_run","int","Max Updates per Run (abort guard)"]]},
+		{t:"Advanced (Price, Create & Guards)",i:"fa-gear",adv:true,f:[["sync_price","toggle","Sync Price"],["sync_disable","toggle","Disable on site when disabled in ERP"],["disable_out_of_stock","toggle","Auto-disable at 0 stock, re-enable on restock"],["create_products","toggle","Create new products"],["price_list","link","Selling Price List","Price List|name"],["price_rounding","int","Price Rounding (decimals)"],["never_send_zero_price","toggle","Never send zero / missing price"],["new_product_category_id","int","New Product Category ID"],["new_product_tax_id","int","New Product Tax ID"],["new_product_name_field","text","Name Field"],["sku_field","text","SKU Field (Item)"],["update_disabled_products","toggle","Also update products disabled on site"],["max_zero_outs","int","Max Zero-Outs per run (extra ones are held; 0 = no limit)"],["max_updates_per_run","int","Max Updates per run (the rest follow next run; 0 = no limit)"]]},
 	];
 
 	function renderSettings(c){
@@ -460,13 +468,13 @@
 	// external stock sources (repeatable)
 	function extSectionHtml(){
 		return '<div class="sec"><div class="sec-h"><i class="fa-solid fa-network-wired"></i> External Stock Sources <button class="btn mini" data-ext-add style="margin-left:auto"><i class="fa-solid fa-plus"></i> Add source</button></div>'+
-			'<div class="sec-body"><div class="sec-desc">Pull stock from other ERPNext sites (Frappe API token) and merge it into the qty pushed to CS-Cart. Matched by <b>Item Code</b>. Each source picks its own merge mode.</div>'+
+			'<div class="sec-body"><div class="sec-desc">Pull stock from other ERPNext sites (Frappe API token) and merge it into the qty pushed to CS-Cart. Matched by <b>Item Code</b>. Each source picks its own merge mode. An empty reply, or one over 30% smaller than the last good one, is treated as a failure — never as zero stock.</div>'+
 			'<div id="extRows" class="ext-rows"></div></div></div>';
 	}
 	function fldWrap(label,inner,wide){ return '<div class="fld'+(wide?" wide":"")+'"><label>'+esc(label)+'</label>'+inner+'</div>'; }
 	function initExtSources(rows){
 		const toArr=(v)=>Array.isArray(v)?v:String(v||"").split(/[\n,]/).map(x=>x.trim()).filter(Boolean);
-		State.ext=(rows||[]).map(r=>({source_name:r.source_name||"",source_type:r.source_type||"ERPNext",enabled:r.enabled?1:0,base_url:r.base_url||"",api_key:r.api_key||"",api_secret:"",secret_set:!!r.secret_set,warehouses:r.warehouses||"",merge_mode:r.merge_mode||"Add on top",verify_ssl:r.verify_ssl?1:0,scope_items:toArr(r.scope_items),scope_brands:toArr(r.scope_brands),scope_item_groups:toArr(r.scope_item_groups),exclude_items:toArr(r.exclude_items),exclude_brands:toArr(r.exclude_brands),exclude_item_groups:toArr(r.exclude_item_groups)}));
+		State.ext=(rows||[]).map(r=>({source_name:r.source_name||"",source_type:r.source_type||"ERPNext",enabled:r.enabled?1:0,base_url:r.base_url||"",api_key:r.api_key||"",api_secret:"",secret_set:!!r.secret_set,last_good:r.last_good||null,warehouses:r.warehouses||"",merge_mode:r.merge_mode||"Add on top",verify_ssl:r.verify_ssl?1:0,scope_items:toArr(r.scope_items),scope_brands:toArr(r.scope_brands),scope_item_groups:toArr(r.scope_item_groups),exclude_items:toArr(r.exclude_items),exclude_brands:toArr(r.exclude_brands),exclude_item_groups:toArr(r.exclude_item_groups)}));
 		drawExt();
 		document.querySelector("[data-ext-add]").onclick=()=>{ syncExtFromDom(); State.ext.push({source_name:"",source_type:"ERPNext",enabled:1,base_url:"",api_key:"",api_secret:"",secret_set:false,warehouses:"",merge_mode:"Add on top",verify_ssl:1,scope_items:[],scope_brands:[],scope_item_groups:[],exclude_items:[],exclude_brands:[],exclude_item_groups:[]}); drawExt(); };
 	}
@@ -475,6 +483,7 @@
 		if(!State.ext.length){ box.innerHTML='<div class="ext-empty">No external sources yet. Click “Add source”.</div>'; return; }
 		box.innerHTML=State.ext.map((r,i)=>extCard(r,i)).join("");
 		box.querySelectorAll("[data-ext-del]").forEach(b=>b.onclick=()=>{ syncExtFromDom(); State.ext.splice(+b.dataset.extDel,1); drawExt(); });
+		box.querySelectorAll("[data-ext-accept]").forEach(b=>b.onclick=()=>acceptExt(+b.dataset.extAccept));
 		box.querySelectorAll("[data-ext-test]").forEach(b=>b.onclick=()=>testExt(+b.dataset.extTest));
 		box.querySelectorAll("[data-extms]").forEach(el=>{ const p=el.dataset.extms.split("|"); initExtMs(el,+p[0],p[1],p[2],p[3]); });
 	}
@@ -490,6 +499,18 @@
 		input.addEventListener("keydown",(e)=>{ if(!drop.classList.contains("show"))return; if(e.key==="ArrowDown")cur=Math.min(cur+1,opts.length-1); else if(e.key==="ArrowUp")cur=Math.max(cur-1,0); else if(e.key==="Enter"){e.preventDefault(); if(opts[cur])pick(opts[cur]);} else return; drop.querySelectorAll(".ms-opt").forEach((el,k)=>el.classList.toggle("cur",k===cur)); });
 		document.addEventListener("click",(e)=>{ if(!box.contains(e.target)) drop.classList.remove("show"); });
 		paint();
+	}
+	function lastGoodHtml(r,i){
+		const g=r.last_good; if(!g) return '<div class="mut" style="font-size:.76rem;margin-top:10px">No reply saved yet. The first sync saves one.</div>';
+		return '<div style="font-size:.78rem;margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">'+
+			(g.fetched_on?'<span class="mut">Last good reply '+fmtDt(g.fetched_on)+' · '+g.items+' items, '+g.in_stock+' in stock</span>':'')+
+			(g.error?'<span class="amber"><i class="fa-solid fa-triangle-exclamation"></i> '+esc(g.error)+'</span>':'')+
+			'<button class="btn mini" data-ext-accept="'+i+'" title="Read the source now and treat its current size as normal">Accept current reply</button></div>';
+	}
+	async function acceptExt(i){
+		const r=State.ext[i]; if(!r||!r.source_name) return;
+		if(!confirm("Read "+r.source_name+" now and treat its current catalogue as normal, even if it is much smaller than before?")) return;
+		try{ r.last_good=await api("accept_source",{source_name:r.source_name},true); syncExtFromDom(); drawExt(); toast(r.source_name+": "+r.last_good.items+" items accepted"); }catch(e){ toast(e.message,"err"); }
 	}
 	function extCard(r,i){
 		const modes=["Add on top","Fill gaps (only where local is 0)","Replace local"];
@@ -517,6 +538,7 @@
 				fldWrap("Only Item Groups",'<div class="ms" data-extms="'+i+'|scope_item_groups|Item Group|name"><input placeholder="search groups… (incl. sub)"><div class="ms-drop"></div></div>')+
 				fldWrap("Except Item Groups",'<div class="ms" data-extms="'+i+'|exclude_item_groups|Item Group|name"><input placeholder="search groups… (incl. sub)"><div class="ms-drop"></div></div>')+
 			'</div></div>'+
+			lastGoodHtml(r,i)+
 			'<div class="ext-status" data-ext-status="'+i+'"></div></div>';
 	}
 	function syncExtFromDom(){
@@ -829,7 +851,7 @@
 			const m=await api("get_products",{ mode:State.pmMode||"all", limit:100000, hide_disabled: State.pmHideDisabled?1:0, hide_zero: State.pmHideZero?1:0 });
 			State.pmData=m;
 			const c=m.counts;
-			$("pmCounts").innerHTML=c.total+' products · <b class="ok-t">'+c.matched+'</b> matched · <b class="amber">'+c.unmatched+'</b> unmatched'+(c.hidden?' · '+c.hidden+' hidden':'')+((m.source_names&&m.source_names.length)?' · <span class="mut">+'+m.source_names.length+' external source(s)</span>':(c.has_warehouses?"":' · <span class="amber">no stock source — ERP qty hidden</span>'))+' · <span id="pmShown" class="mut"></span>';
+			$("pmCounts").innerHTML=c.total+' products · <b class="ok-t">'+c.matched+'</b> matched · <b class="amber">'+c.unmatched+'</b> unmatched'+(c.hidden?' · '+c.hidden+' hidden':'')+((m.source_names&&m.source_names.length)?' · <span class="mut">+'+m.source_names.length+' external source(s)</span>':(c.has_warehouses?"":' · <span class="amber">no stock source — ERP qty hidden</span>'))+((m.sources_down||[]).map(d=>' · <span class="amber">'+esc(d.name)+' unavailable'+(d.as_of?', showing its stock from '+fmtDt(d.as_of):'')+'</span>').join(""))+' · <span id="pmShown" class="mut"></span>';
 			renderProductTable();
 		}catch(e){ $("pmBody").innerHTML='<div class="empty"><i class="fa-solid fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'; }
 	}
@@ -848,6 +870,93 @@
 				'<td class="num diff">'+r.erp_qty+'</td></tr>').join("");
 			$("pmBody").innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr><th>SKU</th><th>Item Code</th><th>Item Name</th><th>Brand</th><th>Item Group</th><th class="num">ERP Qty</th></tr></thead><tbody>'+(rows||'<tr><td colspan="6" class="empty"><i class="fa-solid fa-circle-check"></i>Every ERP item with stock is already on the website.</td></tr>')+'</tbody></table></div>';
 		}catch(e){ $("pmBody").innerHTML='<div class="empty"><i class="fa-solid fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'; }
+	}
+
+	// ---------------- website only ----------------
+	const SO_COLS=[["sku","SKU"],["product_name","Website Name","mut"],["cscart_status","Site","badge"],["cscart_amount","Site Qty","num"],["cscart_price","Site Price","money"],["product_id","Product ID"]];
+	const SO_HIST=[["deleted_on","Date","dt"],["result","Result","badge"],["sku","SKU"],["product_name","Website Name","mut"],["site_amount","Qty","num"],["site_price","Price","money"],["product_id","Product ID"],["requested_by","By","mut"],["message","Message","mut"]];
+	const SO_STATUS={A:"Active",D:"Disabled",H:"Hidden"};
+	function renderSiteOnly(c, sub){
+		State.so={ view:sub==="deleted"?"deleted":"list", rows:[], filters:{}, sort:{k:null,dir:1}, picked:new Set(), full:[] };
+		const seg=(v,l)=>'<button class="seg-b'+(v===State.so.view?" on":"")+'" data-v="'+v+'">'+l+'</button>';
+		const list=State.so.view==="list";
+		c.innerHTML='<div class="toolbar"><div class="seg" id="soMode">'+seg("list","On the website")+seg("deleted","Deleted")+'</div>'+
+			(list?'<button class="btn" id="soFetch"><i class="fa-solid fa-cloud-arrow-down"></i> Fetch from website</button>':'')+
+			'<button class="btn" id="soReload"><i class="fa-solid fa-rotate"></i> Reload</button>'+
+			'<button class="btn" id="soExport"><i class="fa-solid fa-file-excel"></i> Export</button>'+
+			(list?'<button class="btn danger" id="soDel" disabled><i class="fa-solid fa-trash"></i> Delete selected</button>':'')+
+			'<span class="mut" id="soInfo" style="margin-left:auto;font-size:.8rem"></span><span class="mut" id="soShown" style="font-size:.8rem"></span></div>'+
+			'<div class="note" id="soNote"></div><div id="soBody"></div>';
+		c.querySelectorAll("#soMode .seg-b").forEach(b=>b.onclick=()=>{ location.hash="#/website-only"+(b.dataset.v==="deleted"?"/deleted":""); });
+		$("soReload").onclick=runSiteOnly;
+		$("soExport").onclick=()=>{ const cols=State.so.view==="list"?SO_COLS:SO_HIST; downloadExcel("cscart-website-only"+(State.so.view==="list"?"":"-deleted"), cols.map(x=>({label:x[1],num:x[2]==="num"||x[2]==="money",get:r=>r[x[0]]})), State.so.full); };
+		if(list){ $("soDel").onclick=askDelete; $("soFetch").onclick=async()=>{ try{ await api("refresh_map",{},true); toast("Reading the website in the background. Press Reload in a minute.","info"); }catch(e){ toast(e.message,"err"); } }; }
+		runSiteOnly();
+	}
+	async function runSiteOnly(){
+		const so=State.so; $("soBody").innerHTML='<div class="loading"><i class="fa-solid fa-circle-notch spin"></i> Loading…</div>';
+		try{
+			if(so.view==="list"){
+				const m=await api("get_site_only"); if(State.so!==so) return;
+				so.rows=m.rows; so.dry=m.dry_run; so.max=m.max; so.picked.clear();
+				const act=m.rows.filter(r=>r.cscart_status==="A").length;
+				$("soInfo").innerHTML='<b>'+m.rows.length+'</b> products · '+act+' active'+(m.read_on?' · website read '+fmtDt(m.read_on):'');
+				$("soNote").innerHTML='These SKUs match <b>no ERP item at all</b>: not by item code'+', SKU field or barcode, and disabled items count as existing. '+
+					(m.dry_run?'<span class="amber">Dry Run is on, so deleting is switched off.</span>':'Deleting removes the product from the website for good. A copy is kept under <b>Deleted</b>.');
+			}else{
+				so.rows=await api("get_deleted_products"); if(State.so!==so) return;
+				$("soInfo").innerHTML='<b>'+so.rows.filter(r=>r.result==="Deleted").length+'</b> deleted';
+				$("soNote").innerHTML='Every delete request and its result. The full product as it was on the website is saved in <b>CSCart Deleted Product</b>.';
+			}
+			drawSiteOnly();
+		}catch(e){ $("soBody").innerHTML='<div class="empty"><i class="fa-solid fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'; }
+	}
+	function drawSiteOnly(){
+		const so=State.so, list=so.view==="list", cols=list?SO_COLS:SO_HIST, isNum=x=>x[2]==="num"||x[2]==="money";
+		const txt=(x,r)=>x[0]==="cscart_status"?(SO_STATUS[r[x[0]]]||r[x[0]]):r[x[0]];
+		const view=()=>{ let rows=so.rows.slice();
+			cols.forEach(x=>{ const t=so.filters[x[0]]; if(t&&t.trim()) rows=rows.filter(r=>colMatch(t,txt(x,r),isNum(x))); });
+			if(so.sort.k) rows.sort((a,b)=>{ let x=a[so.sort.k],y=b[so.sort.k]; if(x==null&&y==null)return 0; if(x==null)return 1; if(y==null)return -1; if(typeof x==="string"||typeof y==="string"){ x=String(x).toLowerCase(); y=String(y).toLowerCase(); return x<y?-so.sort.dir:x>y?so.sort.dir:0; } return (x-y)*so.sort.dir; });
+			return rows; };
+		const cell=(x,r)=>{ const v=r[x[0]]; if(x[2]==="dt") return '<td>'+esc(fmtDt(v))+'</td>'; if(x[2]==="money") return '<td class="num">'+pmMoney(v)+'</td>'; if(x[2]==="num") return '<td class="num">'+(v==null?"—":v)+'</td>';
+			if(x[2]==="badge"){ const b=x[0]==="result"?({Deleted:"A",Failed:"D",Skipped:"H"}[v]||"H"):v; return '<td><span class="badge b-'+esc(b)+'">'+esc(txt(x,r)||"?")+'</span></td>'; }
+			const full=esc(v==null?"":v); return '<td'+(x[2]==="mut"?' class="mut" title="'+full.replace(/"/g,"&quot;")+'"':'')+'>'+(v?esc(String(v).slice(0,60)):'<span class="mut">(none)</span>')+'</td>'; };
+		const rowFn=r=>'<tr class="'+(so.picked.has(r.product_id)?"picked":"")+'">'+(list?'<td class="sel-c"><input type="checkbox" data-pick="'+esc(r.product_id)+'"'+(so.picked.has(r.product_id)?" checked":"")+' aria-label="Select '+esc(r.sku||r.product_id)+'"></td>':'')+cols.map(x=>cell(x,r)).join("")+'</tr>';
+		const th=x=>'<th class="sortable'+(isNum(x)?" num":"")+(so.sort.k===x[0]?" sorted":"")+'" data-k="'+x[0]+'">'+x[1]+(so.sort.k===x[0]?(so.sort.dir>0?" ▲":" ▼"):"")+'</th>';
+		$("soBody").innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr>'+(list?'<th class="sel-c"><input type="checkbox" id="soAll" aria-label="Select all listed products"></th>':'')+cols.map(th).join("")+'</tr><tr class="filter-row">'+(list?'<th></th>':'')+
+			cols.map(x=>'<th'+(isNum(x)?' class="num"':'')+'><input class="col-f" data-f="'+x[0]+'" value="'+esc(so.filters[x[0]]||"")+'" placeholder="'+(isNum(x)?'&gt;0  &lt;5  1..9':'filter')+'"></th>').join("")+'</tr></thead><tbody></tbody></table></div>';
+		const body=$("soBody"), wrap=body.querySelector(".tbl-wrap"), tb=body.querySelector("tbody");
+		const empty='<tr><td colspan="'+(cols.length+(list?1:0))+'" class="empty"><i class="fa-solid fa-circle-check"></i>'+(so.rows.length?"No rows match the filters.":(list?"Every website product exists in the ERP.":"Nothing has been deleted."))+'</td></tr>';
+		const mount=()=>{ so.full=view(); mountRows(wrap,tb,so.full,rowFn,$("soShown"),empty,"rows"); upd(); };
+		// Only products in the current list count: a filter never leaves hidden rows selected.
+		const upd=()=>{ if(!list) return; const vis=new Set(so.full.map(r=>r.product_id)); [...so.picked].forEach(p=>{ if(!vis.has(p)) so.picked.delete(p); });
+			const n=so.picked.size, b=$("soDel"); b.disabled=!n||!!so.dry; b.innerHTML='<i class="fa-solid fa-trash"></i> Delete selected'+(n?" ("+n+")":"");
+			const a=$("soAll"); if(a){ a.checked=n>0&&n===so.full.length; a.indeterminate=n>0&&n<so.full.length; } };
+		mount();
+		body.querySelectorAll("th.sortable").forEach(h=>h.onclick=()=>{ so.sort=so.sort.k===h.dataset.k?{k:so.sort.k,dir:-so.sort.dir}:{k:h.dataset.k,dir:1}; drawSiteOnly(); });
+		body.querySelectorAll("input.col-f").forEach(i=>i.oninput=()=>{ so.filters[i.dataset.f]=i.value; mount(); });
+		if(list){
+			tb.onchange=e=>{ const p=e.target.dataset.pick; if(!p) return; e.target.checked?so.picked.add(p):so.picked.delete(p); e.target.closest("tr").classList.toggle("picked",e.target.checked); upd(); };
+			$("soAll").onchange=e=>{ so.picked=new Set(e.target.checked?so.full.map(r=>r.product_id):[]); tb.querySelectorAll("[data-pick]").forEach(i=>{ i.checked=e.target.checked; i.closest("tr").classList.toggle("picked",i.checked); }); upd(); };
+		}
+	}
+	function askDelete(){
+		const so=State.so, rows=so.rows.filter(r=>so.picked.has(r.product_id)), n=rows.length; if(!n) return;
+		if(n>so.max){ toast("Delete at most "+so.max+" products at a time.","err"); return; }
+		const act=rows.filter(r=>r.cscart_status==="A").length, qty=rows.filter(r=>r.cscart_amount>0).length;
+		modal("Delete "+n+" product"+(n>1?"s":"")+" from the website",
+			'<div>This permanently removes '+(n>1?"these products":"this product")+' from the live website, with '+(n>1?"their":"its")+' images, descriptions and links. It cannot be undone here.'+
+			(act?' <b>'+act+'</b> active and visible to customers.':'')+(qty?' <b>'+qty+'</b> with stock on the website.':'')+'</div>'+
+			'<div class="del-list"><table class="tbl"><tbody>'+rows.slice(0,100).map(r=>'<tr><td>'+esc(r.sku||"(none)")+'</td><td class="mut">'+esc(String(r.product_name||"").slice(0,60))+'</td><td>'+esc(SO_STATUS[r.cscart_status]||r.cscart_status||"")+'</td><td class="num">'+(r.cscart_amount||0)+'</td></tr>').join("")+'</tbody></table></div>'+
+			(n>100?'<div class="mut" style="font-size:.8rem;margin-bottom:10px">and '+(n-100)+' more</div>':'')+
+			'<div class="fld" style="max-width:260px"><label for="soConfirm">Type '+n+' to confirm</label><input class="inp" id="soConfirm" autocomplete="off" inputmode="numeric"></div>'+
+			'<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px"><button class="btn" data-close>Cancel</button><button class="btn danger" id="soGo" disabled>Delete from website</button></div>');
+		const inp=$("soConfirm"), go=$("soGo"); inp.focus();
+		inp.oninput=()=>{ go.disabled=inp.value.trim()!==String(n); };
+		go.onclick=async()=>{ go.disabled=true; go.textContent="Sending…";
+			try{ await api("delete_site_products",{ product_ids:JSON.stringify(rows.map(r=>r.product_id)), confirm:inp.value.trim() },true);
+				closeModal(); toast("Deleting "+n+" in the background. Follow it under Logs or Deleted.","info"); so.picked.clear(); setTimeout(()=>{ if(State.so===so&&State.tab==="website-only") runSiteOnly(); },8000); }
+			catch(e){ toast(e.message,"err"); go.textContent="Delete from website"; go.disabled=false; } };
 	}
 
 	// ---------------- stylus ----------------

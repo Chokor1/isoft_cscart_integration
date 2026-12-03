@@ -13,23 +13,27 @@ from frappe.utils import flt, getdate, now_datetime
 from isoft_cscart_integration import external
 
 
-def _stylus_cfg():
-	"""First enabled Stylus external source as a normalised cfg, or None."""
+def _stylus_source():
+	"""First enabled Stylus external source row, or None."""
 	s = frappe.get_single("CSCart Integration Settings")
 	for src in (s.external_sources or []):
 		if src.enabled and (src.source_type or "ERPNext") == "Stylus":
-			return external._source_config(src)
+			return src
 	return None
 
 
 def snapshot_stylus():
 	"""Hourly job: store a Stylus catalogue snapshot, then keep every snapshot
 	from today and collapse earlier days to the latest one each."""
-	cfg = _stylus_cfg()
-	if not cfg:
+	src = _stylus_source()
+	if not src:
 		return
 	try:
-		rows = external.fetch_stylus_rows(cfg)
+		rows = external.fetch_stylus_rows(external._source_config(src))
+		qtys = {r["code"]: r["stock"] for r in rows}
+		# An empty or badly truncated reply must not become "the" price list.
+		external.check_reply(src, qtys)
+		external.save_last_good(src, qtys)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "CSCart Stylus snapshot failed")
 		return
@@ -98,5 +102,5 @@ def _collapse_old_days():
 
 def latest_snapshot():
 	rows = frappe.get_all("CSCart Stylus Snapshot", fields=["name", "taken_on"],
-		order_by="creation desc", limit=1)
+		filters={"item_count": [">", 0]}, order_by="creation desc", limit=1)
 	return rows[0] if rows else None

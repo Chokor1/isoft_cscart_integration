@@ -83,8 +83,9 @@ def search(query=None, limit=50, exact=0):
 
 	s = frappe.get_single(SETTINGS_DT)
 	local = erp.local_raw_quantities(s, codes)
-	src_data = external.per_source_qty(s, meta)
-	website = erp.erp_quantities(s, codes, items_meta=meta)
+	entries = external.collect(s)
+	src_data = external.per_source_qty(s, meta, entries)
+	website = erp.erp_quantities(s, codes, items_meta=meta, entries=entries)
 
 	# What the website currently shows (the mirror from the last map refresh).
 	sku_field = s.sku_field or "item_code"

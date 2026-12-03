@@ -19,7 +19,7 @@ import re
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt
+from frappe.utils import add_to_date, cint, flt, get_datetime, now_datetime
 
 from isoft_cscart_integration import erp, external
 
@@ -28,6 +28,18 @@ HAS_LOCAL = "Has local stock"
 ANY = "Any item"
 SOURCE_PRICE = "Source price"
 ERP_PRICE = "ERP price list"
+# Stylus prices come from the hourly snapshot; older than this they are not used
+# and the website price is left as it is.
+MAX_PRICE_AGE_HOURS = 3
+
+
+class _Hold(object):
+	"""price() result: leave the website price unchanged."""
+	def __repr__(self):
+		return "HOLD"
+
+
+HOLD = _Hold()
 
 
 def parse_factor(value):
@@ -84,30 +96,33 @@ def _rules(settings):
 
 
 def _source_prices(settings, source_name):
-	"""{item_code: price} for a Stylus source, from the latest hourly snapshot."""
+	"""{item_code: price} for a Stylus source, from the latest hourly snapshot.
+	None when that snapshot is too old (or missing) to price from."""
 	src = next((s for s in external.enabled_sources(settings) if s.get("source_name") == source_name), None)
 	if not src or (src.get("source_type") or "ERPNext") != "Stylus":
 		return {}
 	from isoft_cscart_integration import stylus
 	snap = stylus.latest_snapshot()
-	if not snap:
-		return {}
+	if not snap or get_datetime(snap["taken_on"]) < add_to_date(now_datetime(), hours=-MAX_PRICE_AGE_HOURS):
+		return None
 	return {r.code: flt(r.price) for r in frappe.get_all("CSCart Stylus Snapshot Item",
 		filters={"parent": snap["name"]}, fields=["code", "price"], limit_page_length=0)}
 
 
 class PriceResolver:
-	"""price(item_code, erp_rate) -> (website_price or None, rule_name or None)."""
+	"""price(item_code, erp_rate) -> (website_price | None | HOLD, rule_name or None)."""
 
-	def __init__(self, settings, items_meta, item_codes=None):
+	def __init__(self, settings, items_meta, item_codes=None, entries=None):
 		self.settings = settings
 		self.rules = _rules(settings)
+		self.items_meta, self.entries = items_meta, []
 		self.local, self.src, self.src_prices = {}, {}, {}
 		if not self.rules:
 			return
 		codes = list(item_codes) if item_codes is not None else list(items_meta or {})
 		self.local = erp.local_raw_quantities(settings, codes)
-		self.src = {d["name"]: d["qtys"] for d in external.per_source_qty(settings, items_meta)}
+		self.entries = external.collect(settings) if entries is None else entries
+		self.src = {d["name"]: d["qtys"] for d in external.per_source_qty(settings, items_meta, self.entries)}
 		for r in self.rules:
 			if r["basis"] == SOURCE_PRICE and r["source"] not in self.src_prices:
 				self.src_prices[r["source"]] = _source_prices(settings, r["source"])
@@ -124,12 +139,32 @@ class PriceResolver:
 			return any(flt(q.get(code, 0)) > 0 for q in self.src.values())
 		return True
 
+	def _unknown(self, rule, code):
+		"""True when the rule depends on a source that is down, so nobody can say
+		whether it applies to this item right now."""
+		if rule["condition"] != NO_LOCAL:
+			return False
+		local = flt(self.local.get(code, 0))
+		if local > 0:
+			return False
+		entries = [e for e in self.entries if not rule["source"] or e["name"] == rule["source"]]
+		return bool(external.is_held(entries, code, local, self.items_meta))
+
+	def display_price(self, code, erp_rate=None):
+		"""price() for screens: a held price shows as unknown."""
+		p, rule = self.price(code, erp_rate)
+		return (None, "{0} (on hold)".format(rule)) if p is HOLD else (p, rule)
+
 	def price(self, code, erp_rate=None):
 		from isoft_cscart_integration.sync import compute_site_price
 		for rule in self.rules:
+			if self._unknown(rule, code):
+				return HOLD, rule["name"]
 			if not self._matches(rule, code):
 				continue
 			if rule["basis"] == SOURCE_PRICE:
+				if self.src_prices.get(rule["source"]) is None:
+					return HOLD, rule["name"]  # prices too old: never fall through to another price
 				base = (self.src_prices.get(rule["source"]) or {}).get(code)
 			else:
 				base = compute_site_price(self.settings, erp_rate) if erp_rate not in (None, 0, 0.0) else None

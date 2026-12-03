@@ -68,7 +68,9 @@
   "col_status",
   "last_status",
   "last_attempt_on",
-  "last_full_attempt_on"
+  "last_full_attempt_on",
+  "next_retry_on",
+  "retry_count"
  ],
  "fields": [
   {
@@ -236,11 +238,11 @@
    "label": "External Stock Sources"
   },
   {
-   "default": "Skip the run",
+   "default": "Hold its items",
    "fieldname": "external_fail_mode",
    "fieldtype": "Select",
    "label": "If an external source is unreachable",
-   "options": "Skip the run\nUse last known values\nUse local only"
+   "options": "Hold its items\nSkip the run\nUse last known values\nUse local only"
   },
   {
    "fieldname": "external_sources",
@@ -342,13 +344,13 @@
    "default": "100",
    "fieldname": "max_zero_outs",
    "fieldtype": "Int",
-   "label": "Max Zero-Outs (abort guard)"
+   "label": "Max Zero-Outs per Run (extra ones are held; 0 = no limit)"
   },
   {
    "default": "2000",
    "fieldname": "max_updates_per_run",
    "fieldtype": "Int",
-   "label": "Max Updates per Run (abort guard)"
+   "label": "Max Updates per Run (the rest follow in the next run; 0 = no limit)"
   },
   {
    "fieldname": "sec_filters",
@@ -398,7 +400,7 @@
    "default": "1",
    "fieldname": "skip_disabled_items",
    "fieldtype": "Check",
-   "label": "Skip disabled items (ignored for Disable sync)"
+   "label": "Skip disabled items"
   },
   {
    "collapsible": 1,
@@ -439,12 +441,28 @@
    "fieldtype": "Datetime",
    "hidden": 1,
    "label": "Last Full Attempt On"
+  },
+  {
+   "fieldname": "next_retry_on",
+   "fieldtype": "Datetime",
+   "hidden": 1,
+   "label": "Next Retry On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "retry_count",
+   "fieldtype": "Int",
+   "hidden": 1,
+   "label": "Retry Count",
+   "read_only": 1,
+   "no_copy": 1
   }
  ],
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-03 12:00:00.000000",
+ "modified": "2026-12-03 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Isoft CSCart Integration",
  "name": "CSCart Integration Settings",

@@ -10,7 +10,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, flt, now_datetime
 
-from isoft_cscart_integration import api, erp, external, pricing, sync
+from isoft_cscart_integration import api, erp, external, pricing, site_only, sync
 
 SETTINGS_DT = "CSCart Integration Settings"
 
@@ -97,6 +97,7 @@ def get_state():
 		"scope_item_groups": r.scope_item_groups,
 		"exclude_items": r.exclude_items, "exclude_brands": r.exclude_brands,
 		"exclude_item_groups": r.exclude_item_groups,
+		"last_good": _last_good(r),
 	} for r in (s.external_sources or [])]
 
 	settings["price_rules"] = [{
@@ -114,6 +115,15 @@ def get_state():
 		"running": sync.is_running(),
 		"logs": _recent_logs(),
 	}
+
+
+def _last_good(src):
+	row = external.baseline(src)
+	error = frappe.db.get_value("CSCart Source Cache", src.source_name, "last_error")
+	if not row and not error:
+		return None
+	return {"fetched_on": str(row.fetched_on) if row else None, "items": cint(row.item_count) if row else 0,
+		"in_stock": cint(row.in_stock_count) if row else 0, "error": error}
 
 
 def _dashboard(s):
@@ -134,21 +144,8 @@ def _recent_logs(limit=15):
 	return frappe.get_all(
 		"CSCart Sync Log",
 		fields=["name", "sync_type", "status", "started_on", "duration_sec",
-			"stock_changes", "price_changes", "price_held", "disabled", "created", "failed", "planned_changes"],
+			"stock_changes", "price_changes", "disabled", "created", "failed", "planned_changes"],
 		order_by="creation desc",
-		limit=limit,
-	)
-
-
-def _price_holds(status=None, limit=100):
-	filters = {}
-	if status:
-		filters["status"] = status
-	return frappe.get_all(
-		"CSCart Price Hold",
-		filters=filters,
-		fields=["name", "item_code", "product_id", "old_price", "new_price", "change_pct", "status", "modified"],
-		order_by="modified desc",
 		limit=limit,
 	)
 
@@ -166,12 +163,6 @@ def get_log_detail(name):
 	return {"name": doc.name, "status": doc.status, "sync_type": doc.sync_type,
 		"changes": doc.changes, "errors": doc.errors,
 		"started_on": doc.started_on, "finished_on": doc.finished_on}
-
-
-@frappe.whitelist()
-def get_price_holds(status=None):
-	_guard()
-	return _price_holds(status)
 
 
 @frappe.whitelist()
@@ -203,6 +194,24 @@ def test_external_source(payload):
 		"total_qty": round(sum(data.values()), 2),
 		"sample": list(data.items())[:5],
 	}
+
+
+@frappe.whitelist(methods=["POST"])
+def accept_source(source_name):
+	"""Read a source now and take its reply as the new normal, even if it is much
+	smaller than before. An empty reply is never accepted."""
+	_guard()
+	s = frappe.get_single(SETTINGS_DT)
+	src = next((r for r in (s.external_sources or []) if r.source_name == source_name), None)
+	if not src:
+		frappe.throw(_("Save the source first."))
+	qtys = external.fetch_source_qty(external._source_config(src))
+	if not qtys:
+		frappe.throw(_("{0} returned an empty list, which is never accepted.").format(source_name))
+	external.save_last_good(src, qtys)
+	external.forget(source_name)
+	frappe.db.commit()
+	return _last_good(src)
 
 
 def _sy_search(rows, txt, keys):
@@ -467,12 +476,13 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 	item_keys = list(items.keys())
 
 	local_raw = erp.local_raw_quantities(s, item_keys)
-	src_data = external.per_source_qty(s, items)         # [{name, qtys}] scoped
+	entries = external.collect(s)                        # each source read once
+	src_data = external.per_source_qty(s, items, entries)  # [{name, qtys}] scoped
 	source_names = [d["name"] for d in src_data]
 	has_qty = bool(s.get("warehouses")) or bool(src_data)
-	total = erp.erp_quantities(s, item_keys, items_meta=items) if has_qty else {}
+	total = erp.erp_quantities(s, item_keys, items_meta=items, entries=entries) if has_qty else {}
 	prices = erp.erp_prices(s, items) if s.price_list else {}
-	resolver = pricing.PriceResolver(s, items, item_keys)
+	resolver = pricing.PriceResolver(s, items, item_keys, entries)
 
 	map_rows = frappe.get_all(
 		"CSCart Product Map",
@@ -497,7 +507,7 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 		else:
 			local_qty, sources_row, total_qty, qty_diff, qty_diff_pct = None, [], None, None, None
 		erp_rate = prices.get(item_code) if matched else None
-		erp_price, price_rule = resolver.price(item_code, erp_rate) if matched else (None, None)
+		erp_price, price_rule = resolver.display_price(item_code, erp_rate) if matched else (None, None)
 		site_price = flt(r.cscart_price)
 		# Δ = ERP − Site, same convention as qty.
 		price_diff = round(erp_price - site_price, 2) if erp_price is not None else None
@@ -536,6 +546,7 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 	return {
 		"rows": shown,
 		"source_names": source_names,
+		"sources_down": [{"name": e["name"], "as_of": str(e["as_of"])[:16] if e["as_of"] else None} for e in entries if e["error"]],
 		"counts": {
 			"total": len(visible_rows),
 			"matched": matched_n,
@@ -649,14 +660,52 @@ def sync_now(full=0):
 	return {"queued": True, "sync_type": sync_type}
 
 
+# ---------------------------------------------------------------------------
+# Website only (on the store, not in the ERP)
+# ---------------------------------------------------------------------------
+
 @frappe.whitelist()
-def set_price_hold_status(name, status):
+def get_site_only():
 	_guard()
-	if status not in ("Pending", "Approved", "Rejected"):
-		frappe.throw(_("Invalid status"))
-	frappe.db.set_value("CSCart Price Hold", name, "status", status)
-	frappe.db.commit()
-	return {"ok": True}
+	s = frappe.get_single(SETTINGS_DT)
+	last = frappe.get_all("CSCart Sync Log", filters={"sync_type": ["in", ["Full", "Map Refresh"]],
+		"status": ["in", ["Success", "Partial", "Dry Run"]]}, pluck="finished_on", order_by="creation desc", limit=1)
+	return {"rows": site_only.get_rows(s), "dry_run": cint(s.dry_run), "max": site_only.MAX_PER_JOB,
+		"running": sync.is_running(), "read_on": str(last[0]) if last else None}
+
+
+@frappe.whitelist()
+def get_deleted_products(limit=1000):
+	_guard()
+	return frappe.get_all("CSCart Deleted Product", fields=["name", "product_id", "sku", "product_name", "site_status",
+		"site_amount", "site_price", "result", "message", "requested_by", "deleted_on"],
+		order_by="creation desc", limit_page_length=min(cint(limit) or 1000, 5000))
+
+
+@frappe.whitelist(methods=["POST"])
+def delete_site_products(product_ids, confirm=None):
+	"""Queue deletion from the website. `confirm` must be the number of products,
+	typed by the user. Everything is checked again in the job."""
+	_guard()
+	ids = list(dict.fromkeys(str(p) for p in frappe.parse_json(product_ids) or []))
+	s = frappe.get_single(SETTINGS_DT)
+	if not ids or not all(p.isdigit() for p in ids):
+		frappe.throw(_("Select at least one product."))
+	if len(ids) > site_only.MAX_PER_JOB:
+		frappe.throw(_("Delete at most {0} products at a time.").format(site_only.MAX_PER_JOB))
+	if str(confirm or "").strip() != str(len(ids)):
+		frappe.throw(_("Type {0} to confirm.").format(len(ids)))
+	if s.dry_run:
+		frappe.throw(_("Dry Run is on, so nothing can be deleted from the website."))
+	if sync.is_running():
+		frappe.throw(_("A sync is running. Try again when it finishes."))
+	allowed = {r.product_id for r in site_only.get_rows(s)}
+	wrong = [p for p in ids if p not in allowed]
+	if wrong:
+		frappe.throw(_("{0} of the selected products exist in the ERP or are no longer listed. Reload the page.").format(len(wrong)))
+	frappe.enqueue("isoft_cscart_integration.site_only.run_delete", queue="long", timeout=sync.JOB_TIMEOUT,
+		job_name="cscart_delete_products", product_ids=ids, user=frappe.session.user)
+	return {"queued": len(ids)}
 
 
 # ---------------------------------------------------------------------------
@@ -673,7 +722,7 @@ def get_preview(only_diff=1, search=None, limit=500):
 	limit = cint(limit) or 500
 
 	items = erp.eligible_items(s)
-	qtys = erp.erp_quantities(s, list(items.keys()))
+	qtys = erp.erp_quantities(s, list(items.keys()), items_meta=items)
 	prices = erp.erp_prices(s, items)
 	resolver = pricing.PriceResolver(s, items)
 	norm_to_item = {m["sku_normalized"]: c for c, m in items.items() if m["sku_normalized"]}
@@ -694,7 +743,7 @@ def get_preview(only_diff=1, search=None, limit=500):
 			mapped_norms.add(r.sku_normalized)
 		erp_qty = cint(qtys.get(item_code, 0)) if matched else None
 		erp_rate = prices.get(item_code) if matched else None
-		erp_price = resolver.price(item_code, erp_rate)[0] if matched else None
+		erp_price = resolver.display_price(item_code, erp_rate)[0] if matched else None
 
 		qty_diff = (erp_qty - cint(r.cscart_amount)) if matched else None
 		price_diff_pct = None
