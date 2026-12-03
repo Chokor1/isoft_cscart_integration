@@ -22,7 +22,7 @@ WRITABLE_FIELDS = [
 	"sync_stock", "sync_price", "sync_disable", "disable_out_of_stock", "create_products",
 	"qty_basis", "safety_stock",
 	"price_list", "erp_price_includes_vat", "vat_rate", "price_rounding",
-	"max_price_change_pct", "never_send_zero_price",
+	"never_send_zero_price",
 	"new_product_category_id", "new_product_tax_id", "new_product_name_field",
 	"sku_field", "update_disabled_products", "max_zero_outs", "max_updates_per_run",
 	"item_filter_type", "brand_filter_type", "item_group_filter_type", "skip_disabled_items",
@@ -483,12 +483,9 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 	)
 
 	all_rows = []
-	matched_n = 0
 	for r in map_rows:
 		item_code = r.item_code or norm_to_item.get(r.sku_normalized)
 		matched = bool(item_code and item_code in items)
-		if matched:
-			matched_n += 1
 		site_amount = cint(r.cscart_amount)
 		if matched and has_qty:
 			local_qty = int(flt(local_raw.get(item_code, 0)))
@@ -514,11 +511,14 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 			"matched": matched,
 		})
 
-	def keep(row):
+	def visible(row):
 		if hide_disabled and row["site_status"] == "D":
 			return False
 		if hide_zero and not row["total_qty"]:
 			return False
+		return True
+
+	def keep(row):
 		if mode == "matched" and not row["matched"]:
 			return False
 		if mode == "unmatched" and row["matched"]:
@@ -529,14 +529,18 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 			return False
 		return True
 
-	shown = [r for r in all_rows if keep(r)][:limit]
+	# The counts describe what the tabs can show: same hide filters as the list.
+	visible_rows = [r for r in all_rows if visible(r)]
+	matched_n = sum(1 for r in visible_rows if r["matched"])
+	shown = [r for r in visible_rows if keep(r)][:limit]
 	return {
 		"rows": shown,
 		"source_names": source_names,
 		"counts": {
-			"total": len(all_rows),
+			"total": len(visible_rows),
 			"matched": matched_n,
-			"unmatched": len(all_rows) - matched_n,
+			"unmatched": len(visible_rows) - matched_n,
+			"hidden": len(all_rows) - len(visible_rows),
 			"has_warehouses": has_qty,
 		},
 	}

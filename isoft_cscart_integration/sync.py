@@ -235,7 +235,6 @@ def build_plan(settings):
 	stats = {
 		"stock_changes": 0,
 		"price_changes": 0,
-		"price_held": 0,
 		"disabled": 0,
 		"created": 0,
 		"zero_outs": 0,
@@ -274,13 +273,9 @@ def build_plan(settings):
 				p = compute_site_price(settings, erp_rate)  # an explicit 0 price list rate
 			if p is not None:
 				if abs(p - flt(row.cscart_price)) >= 0.01:
-					if _price_within_limit(settings, row, p):
-						payload["price"] = p
-						kinds.append("price")
-						stats["price_changes"] += 1
-					else:
-						# change too large — skip it, don't write
-						stats["price_held"] += 1
+					payload["price"] = p
+					kinds.append("price")
+					stats["price_changes"] += 1
 
 		# --- disable (item disabled in ERP) ---
 		if settings.sync_disable and meta["disabled"] and row.cscart_status == "A":
@@ -351,15 +346,6 @@ def build_plan(settings):
 	stats["unmatched_erp_items"] = len(items) - len(mapped_norms)
 	stats["external_failures"] = ext_failures
 	return plan, stats
-
-
-def _price_within_limit(settings, row, new_price):
-	"""True if the price change is within max_price_change_pct (else it is skipped)."""
-	old = flt(row.cscart_price)
-	if old <= 0:
-		return True
-	pct = abs((new_price - old) / old) * 100.0
-	return pct <= flt(settings.max_price_change_pct)
 
 
 # ===========================================================================
@@ -528,7 +514,6 @@ def _finish(log, status, stats, start, plan=None, plan_only=False, error=None):
 	log.duration_sec = round(time.monotonic() - start, 1)
 	log.stock_changes = stats.get("stock_changes", 0)
 	log.price_changes = stats.get("price_changes", 0)
-	log.price_held = stats.get("price_held", 0)
 	log.disabled = stats.get("disabled", 0)
 	log.created = stats.get("created", 0)
 	log.unmatched_erp_items = stats.get("unmatched_erp_items", 0)

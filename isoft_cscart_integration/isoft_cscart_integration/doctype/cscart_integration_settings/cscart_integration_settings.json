@@ -43,7 +43,6 @@
   "vat_rate",
   "col_price",
   "price_rounding",
-  "max_price_change_pct",
   "never_send_zero_price",
   "sec_create",
   "new_product_category_id",
@@ -291,12 +290,6 @@
    "label": "Price Rounding (decimals)"
   },
   {
-   "default": "50",
-   "fieldname": "max_price_change_pct",
-   "fieldtype": "Float",
-   "label": "Max Price Change % (else held)"
-  },
-  {
    "default": "1",
    "fieldname": "never_send_zero_price",
    "fieldtype": "Check",
@@ -451,7 +444,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-23 00:00:00.000000",
+ "modified": "2026-12-03 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Isoft CSCart Integration",
  "name": "CSCart Integration Settings",

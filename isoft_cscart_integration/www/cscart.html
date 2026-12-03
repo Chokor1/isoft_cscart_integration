@@ -829,7 +829,7 @@
 			const m=await api("get_products",{ mode:State.pmMode||"all", limit:100000, hide_disabled: State.pmHideDisabled?1:0, hide_zero: State.pmHideZero?1:0 });
 			State.pmData=m;
 			const c=m.counts;
-			$("pmCounts").innerHTML=c.total+' products · <b class="ok-t">'+c.matched+'</b> matched · <b class="amber">'+c.unmatched+'</b> unmatched'+((m.source_names&&m.source_names.length)?' · <span class="mut">+'+m.source_names.length+' external source(s)</span>':(c.has_warehouses?"":' · <span class="amber">no stock source — ERP qty hidden</span>'))+' · <span id="pmShown" class="mut"></span>';
+			$("pmCounts").innerHTML=c.total+' products · <b class="ok-t">'+c.matched+'</b> matched · <b class="amber">'+c.unmatched+'</b> unmatched'+(c.hidden?' · '+c.hidden+' hidden':'')+((m.source_names&&m.source_names.length)?' · <span class="mut">+'+m.source_names.length+' external source(s)</span>':(c.has_warehouses?"":' · <span class="amber">no stock source — ERP qty hidden</span>'))+' · <span id="pmShown" class="mut"></span>';
 			renderProductTable();
 		}catch(e){ $("pmBody").innerHTML='<div class="empty"><i class="fa-solid fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'; }
 	}
@@ -1069,8 +1069,8 @@
 		c.innerHTML='<div class="loading"><i class="fa-solid fa-circle-notch spin"></i> Loading…</div>';
 		try{
 			const logs=await api("get_logs",{limit:40});
-			const rows=(logs||[]).map(l=>'<tr data-log="'+esc(l.name)+'"><td>'+esc(l.name)+'</td><td class="mut">'+esc(l.sync_type||"")+'</td><td><span class="badge b-'+(l.status||"").replace(/\s/g,"")+'">'+esc(l.status)+'</span></td><td class="mut">'+fmtDt(l.started_on)+'</td><td class="num">'+(l.duration_sec||0)+'s</td><td class="num">'+(l.stock_changes||0)+'</td><td class="num">'+(l.price_changes||0)+'</td><td class="num">'+(l.price_held||0)+'</td><td class="num">'+(l.created||0)+'</td><td class="num '+(l.failed?"diff":"")+'">'+(l.failed||0)+'</td></tr>').join("");
-			c.innerHTML='<div class="tbl-wrap"><table class="tbl click"><thead><tr><th>Log</th><th>Type</th><th>Status</th><th>Started</th><th class="num">Time</th><th class="num">Stock</th><th class="num">Price</th><th class="num">Held</th><th class="num">Created</th><th class="num">Failed</th></tr></thead><tbody>'+(rows||'<tr><td colspan="10" class="empty">No runs yet.</td></tr>')+'</tbody></table></div>';
+			const rows=(logs||[]).map(l=>'<tr data-log="'+esc(l.name)+'"><td>'+esc(l.name)+'</td><td class="mut">'+esc(l.sync_type||"")+'</td><td><span class="badge b-'+(l.status||"").replace(/\s/g,"")+'">'+esc(l.status)+'</span></td><td class="mut">'+fmtDt(l.started_on)+'</td><td class="num">'+(l.duration_sec||0)+'s</td><td class="num">'+(l.stock_changes||0)+'</td><td class="num">'+(l.price_changes||0)+'</td><td class="num">'+(l.created||0)+'</td><td class="num '+(l.failed?"diff":"")+'">'+(l.failed||0)+'</td></tr>').join("");
+			c.innerHTML='<div class="tbl-wrap"><table class="tbl click"><thead><tr><th>Log</th><th>Type</th><th>Status</th><th>Started</th><th class="num">Time</th><th class="num">Stock</th><th class="num">Price</th><th class="num">Created</th><th class="num">Failed</th></tr></thead><tbody>'+(rows||'<tr><td colspan="9" class="empty">No runs yet.</td></tr>')+'</tbody></table></div>';
 			c.querySelectorAll("tr[data-log]").forEach(tr=>tr.onclick=()=>showLog(tr.dataset.log));
 		}catch(e){ c.innerHTML='<div class="empty"><i class="fa-solid fa-triangle-exclamation"></i>'+esc(e.message)+'</div>'; }
 	}

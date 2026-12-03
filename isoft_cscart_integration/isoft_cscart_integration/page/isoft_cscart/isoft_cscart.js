@@ -222,7 +222,6 @@ class CSCartConsole {
 		this.add_control(price, "erp_price_includes_vat", "Check", __("ERP price includes VAT"), s.erp_price_includes_vat);
 		this.add_control(price, "vat_rate", "Float", __("VAT Rate (%)"), s.vat_rate);
 		this.add_control(price, "price_rounding", "Int", __("Price Rounding (decimals)"), s.price_rounding);
-		this.add_control(price, "max_price_change_pct", "Float", __("Max Price Change % (else held)"), s.max_price_change_pct);
 		this.add_control(price, "never_send_zero_price", "Check", __("Never send zero / missing price"), s.never_send_zero_price);
 
 		const cr = section(__("Create Products"));
