@@ -568,15 +568,16 @@
 			'<div id="ruleRows" class="ext-rows"></div></div></div>';
 	}
 	function initRules(rows){
-		State.rules=(rows||[]).map(r=>({enabled:r.enabled?1:0, rule_name:r.rule_name||"", condition:r.condition||RULE_WHEN[0], source:r.source||"", price_basis:r.price_basis||RULE_FROM[0], factor:r.factor||"1"}));
+		State.rules=(rows||[]).map(r=>({enabled:r.enabled?1:0, set_erp_price:r.set_erp_price?1:0, rule_name:r.rule_name||"", condition:r.condition||RULE_WHEN[0], source:r.source||"", price_basis:r.price_basis||RULE_FROM[0], factor:r.factor||"1"}));
 		drawRules();
-		document.querySelector("[data-rule-add]").onclick=()=>{ syncRulesFromDom(); State.rules.push({enabled:1, rule_name:"", condition:RULE_WHEN[0], source:"", price_basis:RULE_FROM[0], factor:"1"}); drawRules(); };
+		document.querySelector("[data-rule-add]").onclick=()=>{ syncRulesFromDom(); State.rules.push({enabled:1, set_erp_price:0, rule_name:"", condition:RULE_WHEN[0], source:"", price_basis:RULE_FROM[0], factor:"1"}); drawRules(); };
 	}
 	function ruleCalcHtml(r){
 		const f=parseFactor(r.factor);
 		if(f===null) return '<div class="rule-calc bad">Not a valid multiplier — use numbers like 1.1111 × 0.98</div>';
 		const base=r.price_basis==="ERP price list"?"price list price":((r.source||"source")+" price");
-		return '<div class="rule-calc">website price = '+esc(base)+' × <b>'+(+f.toFixed(6))+'</b></div>';
+		const who=(r.set_erp_price&&r.price_basis!=="ERP price list")?"website and ERP price":"website price";
+		return '<div class="rule-calc">'+who+' = '+esc(base)+' × <b>'+(+f.toFixed(6))+'</b></div>';
 	}
 	function drawRules(){
 		const box=document.getElementById("ruleRows"); if(!box) return;
@@ -596,13 +597,15 @@
 					fldWrap("Source",'<select class="sel" data-rule="'+i+'.source">'+srcOpts+'</select>')+
 					fldWrap("Price from",'<select class="sel" data-rule="'+i+'.price_basis">'+RULE_FROM.map(o=>'<option '+(o===r.price_basis?"selected":"")+'>'+o+'</option>').join("")+'</select>')+
 					fldWrap("Multiply by",'<input class="inp" data-rule="'+i+'.factor" value="'+esc(r.factor)+'" placeholder="1.1111 × 0.98"><div data-rule-calc="'+i+'">'+ruleCalcHtml(r)+'</div>')+
+					'<div class="fld wide"><label class="sw"><input type="checkbox" data-rule="'+i+'.set_erp_price" '+(r.set_erp_price?"checked":"")+(r.price_basis==="ERP price list"?" disabled":"")+'><span class="t"></span>Also set the ERP price (Selling Price List), with a note on where it came from, so the shop charges the same</label></div>'+
 				'</div></div>';
-		}).join("")+'<div class="rule-eg">Example — sell Stylus stock when we have none: <b>When</b> Only the source has stock · <b>Source</b> Stylus · <b>Price from</b> Source price · <b>Multiply by</b> 1.1111 × 0.98</div>';
+		}).join("")+'<div class="rule-eg"><b>Only the source has stock</b> = nothing in our warehouses and nothing at any other source (with Source = Stylus: if Unicom has it, the rule does not apply). Example — sell Stylus stock when we have none: <b>When</b> Only the source has stock · <b>Source</b> Stylus · <b>Price from</b> Source price · <b>Multiply by</b> 1.1111 × 0.98</div>';
 		const move=(i,d)=>{ syncRulesFromDom(); const a=State.rules; [a[i],a[i+d]]=[a[i+d],a[i]]; drawRules(); };
 		box.querySelectorAll("[data-rule-up]").forEach(b=>b.onclick=()=>move(+b.dataset.ruleUp,-1));
 		box.querySelectorAll("[data-rule-down]").forEach(b=>b.onclick=()=>move(+b.dataset.ruleDown,1));
 		box.querySelectorAll("[data-rule-del]").forEach(b=>b.onclick=()=>{ syncRulesFromDom(); State.rules.splice(+b.dataset.ruleDel,1); drawRules(); });
-		box.querySelectorAll('[data-rule$=".factor"],[data-rule$=".price_basis"],[data-rule$=".source"]').forEach(el=>el.addEventListener(el.tagName==="SELECT"?"change":"input",()=>{ syncRulesFromDom(); const i=+el.dataset.rule.split(".")[0]; const c=box.querySelector('[data-rule-calc="'+i+'"]'); if(c) c.innerHTML=ruleCalcHtml(State.rules[i]); }));
+		box.querySelectorAll('[data-rule$=".factor"],[data-rule$=".price_basis"],[data-rule$=".source"],[data-rule$=".set_erp_price"]').forEach(el=>el.addEventListener(el.tagName==="SELECT"?"change":"input",()=>{ syncRulesFromDom(); const i=+el.dataset.rule.split(".")[0]; const c=box.querySelector('[data-rule-calc="'+i+'"]'); if(c) c.innerHTML=ruleCalcHtml(State.rules[i]);
+			const cb=box.querySelector('[data-rule="'+i+'.set_erp_price"]'); if(cb){ cb.disabled=State.rules[i].price_basis==="ERP price list"; if(cb.disabled){ cb.checked=false; State.rules[i].set_erp_price=0; } } }));
 	}
 	function syncRulesFromDom(){
 		document.querySelectorAll("[data-rule]").forEach(el=>{ const p=el.dataset.rule.split("."); const i=+p[0]; if(!State.rules[i]) return; State.rules[i][p[1]]= el.type==="checkbox"?(el.checked?1:0):el.value; });
@@ -683,6 +686,8 @@
 		if(badRule>=0){ toast("Price rule #"+(badRule+1)+": the multiplier is not valid — use numbers like 1.1111 × 0.98.","err"); return; }
 		const noSrc=(payload.price_rules||[]).findIndex(r=>r.enabled && r.price_basis==="Source price" && !String(r.source||"").trim());
 		if(noSrc>=0){ toast("Price rule #"+(noSrc+1)+": choose the Source whose price to use.","err"); return; }
+		const noList=(payload.price_rules||[]).findIndex(r=>r.enabled && r.set_erp_price && !payload.price_list);
+		if(noList>=0){ toast("Price rule #"+(noList+1)+": choose the Selling Price List (Advanced) to write the ERP price into.","err"); return; }
 		const bad=(payload.external_sources||[]).findIndex(r=>!(String(r.source_name||"").trim() && String(r.base_url||"").trim()));
 		if(bad>=0){ toast("External source #"+(bad+1)+": a Source Name and Base URL are both required (or remove the row).","err"); return; }
 		try{ State.data = await api("save_settings", { payload: JSON.stringify(payload) }, true); toast(payload.external_sources.length ? (payload.external_sources.length+" external source(s) saved") : "Settings saved"); render(); }

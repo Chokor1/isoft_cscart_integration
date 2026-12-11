@@ -70,6 +70,12 @@ def validate_rules(settings):
 			frappe.throw(_("Price rule '{0}': {1}").format(label, e))
 		if not r.enabled:
 			continue
+		if r.get("set_erp_price"):
+			if r.price_basis != SOURCE_PRICE:
+				frappe.throw(_("Price rule '{0}': 'Also set the ERP price' needs Price from = Source price. "
+					"With the ERP price list it would multiply the price again on every run.").format(label))
+			if not settings.price_list:
+				frappe.throw(_("Price rule '{0}': choose the Selling Price List to write the price into.").format(label))
 		if r.source and r.source not in sources:
 			frappe.throw(_("Price rule '{0}': there is no External Stock Source called '{1}'.").format(label, r.source))
 		if r.price_basis == SOURCE_PRICE:
@@ -91,6 +97,7 @@ def _rules(settings):
 		out.append({
 			"name": r.rule_name or r.condition, "condition": r.condition or ANY,
 			"source": (r.source or "").strip(), "basis": r.price_basis or SOURCE_PRICE, "factor": factor,
+			"factor_text": (r.factor or "1").strip(), "set_erp": bool(r.get("set_erp_price")),
 		})
 	return out
 
@@ -135,6 +142,9 @@ class PriceResolver:
 			if local > 0:
 				return False
 			if rule["source"]:
+				# Only this source: not when any other source also has it.
+				if any(flt(q.get(code, 0)) > 0 for name, q in self.src.items() if name != rule["source"]):
+					return False
 				return flt((self.src.get(rule["source"]) or {}).get(code, 0)) > 0
 			return any(flt(q.get(code, 0)) > 0 for q in self.src.values())
 		return True
@@ -147,8 +157,8 @@ class PriceResolver:
 		local = flt(self.local.get(code, 0))
 		if local > 0:
 			return False
-		entries = [e for e in self.entries if not rule["source"] or e["name"] == rule["source"]]
-		return bool(external.is_held(entries, code, local, self.items_meta))
+		# Every source counts: "only this source" also needs the others to be at 0.
+		return bool(external.is_held(self.entries, code, local, self.items_meta))
 
 	def display_price(self, code, erp_rate=None):
 		"""price() for screens: a held price shows as unknown."""
@@ -156,21 +166,75 @@ class PriceResolver:
 		return (None, "{0} (on hold)".format(rule)) if p is HOLD else (p, rule)
 
 	def price(self, code, erp_rate=None):
+		d = self.detail(code, erp_rate)
+		return d["price"], d["rule"]
+
+	def detail(self, code, erp_rate=None):
+		"""{price, rule, base, factor, factor_text, source, set_erp}: the price and
+		how it was made. price is a number, None or HOLD."""
 		from isoft_cscart_integration.sync import compute_site_price
 		for rule in self.rules:
+			out = {"rule": rule["name"], "base": None, "factor": rule["factor"], "factor_text": rule["factor_text"],
+				"source": rule["source"], "set_erp": rule["set_erp"] and rule["basis"] == SOURCE_PRICE}
 			if self._unknown(rule, code):
-				return HOLD, rule["name"]
+				return dict(out, price=HOLD)
 			if not self._matches(rule, code):
 				continue
 			if rule["basis"] == SOURCE_PRICE:
 				if self.src_prices.get(rule["source"]) is None:
-					return HOLD, rule["name"]  # prices too old: never fall through to another price
+					return dict(out, price=HOLD)  # prices too old: never fall through to another price
 				base = (self.src_prices.get(rule["source"]) or {}).get(code)
 			else:
 				base = compute_site_price(self.settings, erp_rate) if erp_rate not in (None, 0, 0.0) else None
 			if not base:
 				continue  # rule matched but has no price for this item -> try the next one
-			return flt(base * rule["factor"], cint(self.settings.price_rounding)), rule["name"]
-		if erp_rate in (None, 0, 0.0):
-			return None, None
-		return compute_site_price(self.settings, erp_rate), None
+			return dict(out, base=base, price=flt(base * rule["factor"], cint(self.settings.price_rounding)))
+		price = None if erp_rate in (None, 0, 0.0) else compute_site_price(self.settings, erp_rate)
+		return {"price": price, "rule": None, "set_erp": False}
+
+
+def erp_rate_for(settings, site_price):
+	"""The Selling Price List rate that makes the sync send `site_price`:
+	the inverse of sync.compute_site_price."""
+	rate = flt(site_price)
+	if settings.erp_price_includes_vat:
+		rate = rate * (1 + flt(settings.vat_rate) / 100.0)
+	return flt(rate, 2)
+
+
+def erp_price_note(settings, d, old_rate):
+	"""The Item Price note: where this price came from."""
+	n = lambda v: "{0:,.2f}".format(flt(v))
+	text = 'Set by the CS-Cart sync, price rule "{0}": {1} price {2} x {3} = {4} (website price, excl. VAT).'.format(
+		d["rule"], d["source"] or "source", n(d["base"]), d["factor_text"], n(d["price"]))
+	if settings.erp_price_includes_vat:
+		text += " This list includes {0}% VAT: {1}.".format(flt(settings.vat_rate), n(erp_rate_for(settings, d["price"])))
+	text += " Updated {0}.".format(frappe.utils.format_datetime(now_datetime(), "dd-MM-yyyy HH:mm"))
+	if old_rate:
+		text += " Previous price: {0}.".format(n(old_rate))
+	return text
+
+
+def set_erp_prices(settings, updates, item_uoms):
+	"""Write each {item_code, rate, row, note} into the Selling Price List.
+	Returns (done, errors)."""
+	done, errors = 0, []
+	for u in updates:
+		try:
+			if u["row"]:
+				doc = frappe.get_doc("Item Price", u["row"])
+				doc.price_list_rate = u["rate"]
+				doc.note = u["note"]
+			else:
+				doc = frappe.get_doc({"doctype": "Item Price", "price_list": settings.price_list,
+					"item_code": u["item_code"], "uom": item_uoms.get(u["item_code"]),
+					"price_list_rate": u["rate"], "note": u["note"]})
+			doc.flags.ignore_permissions = True
+			doc.save() if not doc.is_new() else doc.insert()
+			done += 1
+		except Exception as e:
+			frappe.db.rollback()
+			errors.append("{0}: ERP price not set: {1}".format(u["item_code"], e))
+		else:
+			frappe.db.commit()
+	return done, errors

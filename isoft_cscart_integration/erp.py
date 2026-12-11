@@ -196,7 +196,12 @@ def erp_quantities(settings, item_codes=None, failures=None, items_meta=None, en
 # ---------------------------------------------------------------------------
 
 def erp_prices(settings, items_meta):
-	"""Return item_code -> price_list_rate for the configured selling price list.
+	"""Return item_code -> price_list_rate for the configured selling price list."""
+	return {code: v["rate"] for code, v in erp_price_rows(settings, items_meta).items()}
+
+
+def erp_price_rows(settings, items_meta):
+	"""Return item_code -> {name, rate} of the Item Price row the sync reads.
 
 	items_meta is the dict from eligible_items (needed for stock_uom matching).
 	Picks the row with no customer/batch, valid for today, latest valid_from.
@@ -209,6 +214,7 @@ def erp_prices(settings, items_meta):
 		"Item Price",
 		filters={"price_list": settings.price_list, "selling": 1},
 		fields=[
+			"name",
 			"item_code",
 			"price_list_rate",
 			"uom",
@@ -235,6 +241,6 @@ def erp_prices(settings, items_meta):
 			continue
 		cur = best.get(r.item_code)
 		if cur is None or (r.valid_from or "") > (cur.get("valid_from") or ""):
-			best[r.item_code] = {"rate": r.price_list_rate, "valid_from": r.valid_from or ""}
+			best[r.item_code] = {"name": r.name, "rate": r.price_list_rate, "valid_from": r.valid_from or ""}
 
-	return {code: v["rate"] for code, v in best.items()}
+	return best

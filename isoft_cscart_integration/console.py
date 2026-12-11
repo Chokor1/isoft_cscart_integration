@@ -103,6 +103,7 @@ def get_state():
 	settings["price_rules"] = [{
 		"enabled": r.enabled, "rule_name": r.rule_name, "condition": r.condition,
 		"source": r.source, "price_basis": r.price_basis, "factor": r.factor,
+		"set_erp_price": r.set_erp_price,
 	} for r in (s.get("price_rules") or [])]
 
 	settings["last_sync_on"] = s.last_sync_on
@@ -623,6 +624,7 @@ def save_settings(payload):
 				"source": (row.get("source") or "").strip(),
 				"price_basis": row.get("price_basis") or pricing.SOURCE_PRICE,
 				"factor": (str(row.get("factor") or "").strip() or "1"),
+				"set_erp_price": 1 if row.get("set_erp_price") else 0,
 			})
 
 	s.save(ignore_permissions=True)

@@ -308,7 +308,9 @@ def build_plan(settings):
 	if need_qty and codes and not local and (settings.warehouses or not entries):
 		# No stock records at all is a setup problem, not "everything sold out".
 		frappe.throw("The selected warehouses hold no stock records. Check Settings > Stock Source; nothing was sent.")
-	prices = erp.erp_prices(settings, items) if need_price else {}
+	price_rows = erp.erp_price_rows(settings, items) if need_price else {}
+	prices = {c: v["rate"] for c, v in price_rows.items()}
+	erp_updates = []
 	resolver = pricing.PriceResolver(settings, items, entries=entries) if need_price else None
 	held = defaultdict(int)
 
@@ -372,7 +374,14 @@ def build_plan(settings):
 		price_rule = None
 		if settings.sync_price and not (site_disabled and not settings.update_disabled_products):
 			erp_rate = prices.get(item_code)
-			p, price_rule = resolver.price(item_code, erp_rate)
+			d = resolver.detail(item_code, erp_rate)
+			p, price_rule = d["price"], d["rule"]
+			if d["set_erp"] and p is not pricing.HOLD and p and settings.price_list:
+				rate = pricing.erp_rate_for(settings, p)
+				if abs(rate - flt(erp_rate)) >= 0.01:
+					erp_updates.append({"item_code": item_code, "rate": rate, "old": erp_rate,
+						"row": (price_rows.get(item_code) or {}).get("name"),
+						"note": pricing.erp_price_note(settings, d, erp_rate), "rule": price_rule})
 			if p is pricing.HOLD:
 				p = None
 				stats["price_waiting"] += 1
@@ -460,6 +469,8 @@ def build_plan(settings):
 	stats["unmatched_erp_items"] = len(items) - len(mapped_norms)
 	stats["external_failures"] = ext_failures
 	stats["held"] = dict(held)
+	stats["erp_updates"] = erp_updates
+	stats["item_uoms"] = {c: m.get("stock_uom") for c, m in items.items()}
 	frappe.db.commit()  # keep the last good supplier values collected above
 	return plan, stats
 
@@ -556,12 +567,22 @@ def run_sync(sync_type="Incremental"):
 		deferred = max(0, len(plan) - batch) if batch > 0 else 0
 		to_send = plan[:batch] if deferred else plan
 
+		erp_updates = stats["erp_updates"]
+		erp_log = [{"action": "erp_price", "item_code": u["item_code"], "sku": u["item_code"],
+			"kind": ["erp-price"], "payload": {"old": u["old"], "new": u["rate"]}, "price_rule": u["rule"]} for u in erp_updates]
+
 		if settings.dry_run:
-			_finish(log, "Dry Run", stats, start, plan=plan, error="\n".join(notes + info))
+			if erp_updates:
+				info.append("{0} ERP price(s) would be set from price rules (not written in Dry Run).".format(len(erp_updates)))
+			_finish(log, "Dry Run", stats, start, plan=plan + erp_log, error="\n".join(notes + info))
 			_advance_success_stamp(settings, sync_type)
 			return {"status": "Dry Run", "log": log.name, "planned": len(plan)}
 
 		result = _execute(settings, to_send, lock)
+		if erp_updates:
+			n, errs = pricing.set_erp_prices(settings, erp_updates, stats["item_uoms"])
+			info.append("{0} ERP price(s) in {1} set from price rules.".format(n, settings.price_list))
+			notes.extend(errs)
 		deferred += result["not_sent"]
 		if deferred:
 			notes.append("{0} change(s) left for the next run, in about {1} minutes.".format(deferred, RETRY_MINUTES))
@@ -578,7 +599,7 @@ def run_sync(sync_type="Incremental"):
 			if deferred:
 				_schedule_retry(count_it=False)
 		stats["failed"] = result["failed"]
-		_finish(log, final, stats, start, plan=to_send, error="\n".join(notes + info), alert=used in (0, MAX_QUICK_RETRIES))
+		_finish(log, final, stats, start, plan=to_send + erp_log, error="\n".join(notes + info), alert=used in (0, MAX_QUICK_RETRIES))
 		if not nothing_worked:
 			_advance_success_stamp(settings, sync_type)
 		return {"status": final, "log": log.name, "sent": result["ok"], "failed": result["failed"]}
@@ -739,7 +760,7 @@ def _summarize_plan(plan):
 	return [
 		{
 			"action": a["action"],
-			"product_id": a.get("product_id"),
+			**({"product_id": a["product_id"]} if a["action"] != "erp_price" else {}),
 			"item_code": a["item_code"],
 			"sku": a.get("sku"),
 			"kind": a.get("kind"),
