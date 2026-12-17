@@ -462,7 +462,7 @@ def get_warehouses():
 def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=0):
 	"""Website products from the map with their ERP match + stock comparison.
 
-	mode: all | matched | unmatched | changes
+	mode: all | matched | unmatched | changes (stock differs) | price_changes (price differs)
 	hide_disabled: drop products disabled on the site (status D).
 	hide_zero: drop rows whose ERP qty is 0 or has no ERP match.
 	"""
@@ -536,6 +536,8 @@ def get_products(mode="all", search=None, limit=800, hide_disabled=0, hide_zero=
 		if mode == "unmatched" and row["matched"]:
 			return False
 		if mode == "changes" and not row["qty_diff"]:
+			return False
+		if mode == "price_changes" and (row["price_diff"] is None or abs(row["price_diff"]) < 0.01):
 			return False
 		if search and search not in (row["sku"] or "").upper() and search not in (row["item_code"] or "").upper():
 			return False

@@ -723,7 +723,7 @@
 		const seg=(m,l)=>'<button class="seg-b'+(m===savedMode?" on":"")+'" data-m="'+m+'">'+l+'</button>';
 		c.innerHTML=
 			'<div class="toolbar">'+
-				'<div class="seg" id="pmMode">'+seg("all","All")+seg("matched","Matched")+seg("unmatched","Unmatched")+seg("changes","Stock Δ")+seg("missing","Missing on Site")+'</div>'+
+				'<div class="seg" id="pmMode">'+seg("all","All")+seg("matched","Matched")+seg("unmatched","Unmatched")+seg("changes","Stock Δ")+seg("price_changes","Price Δ")+seg("missing","Missing on Site")+'</div>'+
 				'<label class="check"><input type="checkbox" id="pmHide" '+(savedHide?"checked":"")+'> Hide disabled</label>'+
 				'<label class="check"><input type="checkbox" id="pmHideZero" '+(savedZero?"checked":"")+'> Hide 0 ERP qty</label>'+
 				'<input class="inp" id="pmSearch" style="max-width:200px" placeholder="Search SKU or Item…">'+
