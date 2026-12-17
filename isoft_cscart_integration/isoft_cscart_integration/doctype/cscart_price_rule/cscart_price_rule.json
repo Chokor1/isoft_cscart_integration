@@ -12,6 +12,8 @@
   "column_break_1",
   "price_basis",
   "factor",
+  "round_price",
+  "round_to",
   "set_erp_price"
  ],
  "fields": [
@@ -65,6 +67,20 @@
   },
   {
    "default": "0",
+   "fieldname": "round_price",
+   "fieldtype": "Check",
+   "label": "Round the price",
+   "description": "Round the rule's price to the nearest step (Benguela style). With 50: remainder 0-24 -> 00, 25-74 -> 50, 75-99 -> next 100. Used for the website and, when 'Also set the ERP price' is on, the ERP price."
+  },
+  {
+   "default": "50",
+   "depends_on": "round_price",
+   "fieldname": "round_to",
+   "fieldtype": "Float",
+   "label": "Round To Nearest"
+  },
+  {
+   "default": "0",
    "fieldname": "set_erp_price",
    "fieldtype": "Check",
    "label": "Also set the ERP price",
@@ -73,7 +89,7 @@
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-12-11 12:00:00.000000",
+ "modified": "2026-12-17 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Isoft CSCart Integration",
  "name": "CSCart Price Rule",

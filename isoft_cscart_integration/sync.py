@@ -377,7 +377,7 @@ def build_plan(settings):
 			d = resolver.detail(item_code, erp_rate)
 			p, price_rule = d["price"], d["rule"]
 			if d["set_erp"] and p is not pricing.HOLD and p and settings.price_list:
-				rate = pricing.erp_rate_for(settings, p)
+				rate = pricing.erp_rate_for(settings, p, d.get("round_to"))
 				if abs(rate - flt(erp_rate)) >= 0.01:
 					erp_updates.append({"item_code": item_code, "rate": rate, "old": erp_rate,
 						"row": (price_rows.get(item_code) or {}).get("name"),

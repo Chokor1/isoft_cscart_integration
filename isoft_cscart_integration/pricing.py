@@ -13,8 +13,12 @@ back to the Selling Price List (sync.compute_site_price).
   Multiply By .. e.g. "1.1111 x 0.98"  ->  1.088878
 
 A "Source price" is used exactly as the formula says (no VAT adjustment); an
-"ERP price list" price first gets the usual VAT/rounding treatment."""
+"ERP price list" price first gets the usual VAT/rounding treatment.
 
+"Round the price" (Benguela style) rounds the rule's result to the nearest step:
+with 50, remainder 0-24 -> 00, 25-74 -> 50, 75-99 -> next 100."""
+
+import math
 import re
 
 import frappe
@@ -59,6 +63,16 @@ def parse_factor(value):
 	return result
 
 
+def round_nearest(price, step):
+	"""Nearest multiple of `step`, halves up: 115,010 -> 115,000; 115,025 -> 115,050.
+	Never rounds a price down to 0 (the price is kept as it is)."""
+	price, step = flt(price), flt(step)
+	if step <= 0 or price <= 0:
+		return price
+	result = flt(math.floor(flt(price / step, 6) + 0.5) * step, 6)
+	return result if result > 0 else price
+
+
 def validate_rules(settings):
 	"""Called on settings save: every enabled rule must be usable."""
 	sources = {s.source_name: (s.source_type or "ERPNext") for s in (settings.external_sources or [])}
@@ -68,6 +82,8 @@ def validate_rules(settings):
 			parse_factor(r.factor)
 		except ValueError as e:
 			frappe.throw(_("Price rule '{0}': {1}").format(label, e))
+		if r.get("round_price") and flt(r.get("round_to")) <= 0:
+			frappe.throw(_("Price rule '{0}': 'Round to nearest' must be greater than 0 (e.g. 50).").format(label))
 		if not r.enabled:
 			continue
 		if r.get("set_erp_price"):
@@ -98,6 +114,7 @@ def _rules(settings):
 			"name": r.rule_name or r.condition, "condition": r.condition or ANY,
 			"source": (r.source or "").strip(), "basis": r.price_basis or SOURCE_PRICE, "factor": factor,
 			"factor_text": (r.factor or "1").strip(), "set_erp": bool(r.get("set_erp_price")),
+			"round_to": flt(r.get("round_to")) if r.get("round_price") else 0,
 		})
 	return out
 
@@ -170,12 +187,13 @@ class PriceResolver:
 		return d["price"], d["rule"]
 
 	def detail(self, code, erp_rate=None):
-		"""{price, rule, base, factor, factor_text, source, set_erp}: the price and
-		how it was made. price is a number, None or HOLD."""
+		"""{price, rule, base, factor, factor_text, source, set_erp, round_to, unrounded}:
+		the price and how it was made. price is a number, None or HOLD."""
 		from isoft_cscart_integration.sync import compute_site_price
 		for rule in self.rules:
 			out = {"rule": rule["name"], "base": None, "factor": rule["factor"], "factor_text": rule["factor_text"],
-				"source": rule["source"], "set_erp": rule["set_erp"] and rule["basis"] == SOURCE_PRICE}
+				"source": rule["source"], "set_erp": rule["set_erp"] and rule["basis"] == SOURCE_PRICE,
+				"round_to": rule["round_to"]}
 			if self._unknown(rule, code):
 				return dict(out, price=HOLD)
 			if not self._matches(rule, code):
@@ -188,27 +206,38 @@ class PriceResolver:
 				base = compute_site_price(self.settings, erp_rate) if erp_rate not in (None, 0, 0.0) else None
 			if not base:
 				continue  # rule matched but has no price for this item -> try the next one
-			return dict(out, base=base, price=flt(base * rule["factor"], cint(self.settings.price_rounding)))
+			raw = flt(base * rule["factor"], cint(self.settings.price_rounding))
+			price = round_nearest(raw, rule["round_to"]) if rule["round_to"] else raw
+			return dict(out, base=base, unrounded=raw, price=price)
 		price = None if erp_rate in (None, 0, 0.0) else compute_site_price(self.settings, erp_rate)
-		return {"price": price, "rule": None, "set_erp": False}
+		return {"price": price, "rule": None, "set_erp": False, "round_to": 0}
 
 
-def erp_rate_for(settings, site_price):
+def erp_rate_for(settings, site_price, round_to=0):
 	"""The Selling Price List rate that makes the sync send `site_price`:
-	the inverse of sync.compute_site_price."""
+	the inverse of sync.compute_site_price. When the list includes VAT and the
+	rule rounds, the shop price (with VAT) is rounded too."""
 	rate = flt(site_price)
 	if settings.erp_price_includes_vat:
 		rate = rate * (1 + flt(settings.vat_rate) / 100.0)
+		if round_to:
+			rate = round_nearest(rate, round_to)
 	return flt(rate, 2)
 
 
 def erp_price_note(settings, d, old_rate):
 	"""The Item Price note: where this price came from."""
 	n = lambda v: "{0:,.2f}".format(flt(v))
-	text = 'Set by the CS-Cart sync, price rule "{0}": {1} price {2} x {3} = {4} (website price, excl. VAT).'.format(
-		d["rule"], d["source"] or "source", n(d["base"]), d["factor_text"], n(d["price"]))
+	if d.get("round_to"):
+		text = 'Set by the CS-Cart sync, price rule "{0}": {1} price {2} x {3} = {4}, rounded to the nearest {5}: {6} (website price, excl. VAT).'.format(
+			d["rule"], d["source"] or "source", n(d["base"]), d["factor_text"], n(d.get("unrounded")),
+			"{0:g}".format(flt(d["round_to"])), n(d["price"]))
+	else:
+		text = 'Set by the CS-Cart sync, price rule "{0}": {1} price {2} x {3} = {4} (website price, excl. VAT).'.format(
+			d["rule"], d["source"] or "source", n(d["base"]), d["factor_text"], n(d["price"]))
 	if settings.erp_price_includes_vat:
-		text += " This list includes {0}% VAT: {1}.".format(flt(settings.vat_rate), n(erp_rate_for(settings, d["price"])))
+		text += " This list includes {0}% VAT: {1}.".format(flt(settings.vat_rate),
+			n(erp_rate_for(settings, d["price"], d.get("round_to"))))
 	text += " Updated {0}.".format(frappe.utils.format_datetime(now_datetime(), "dd-MM-yyyy HH:mm"))
 	if old_rate:
 		text += " Previous price: {0}.".format(n(old_rate))
